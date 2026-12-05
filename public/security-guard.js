@@ -9,6 +9,7 @@
     if (!isAdminPage && !isDoctorPage && !isReceptionPage) return;
 
     const PAGE_TYPE = isAdminPage ? 'admin' : (isDoctorPage ? 'doctor' : 'reception');
+    let pendingResetCount = 0;
 
     function getClinicSlug() {
         const q = new URLSearchParams(window.location.search).get('clinic');
@@ -16,6 +17,25 @@
         if (isDoctorPage) return localStorage.getItem('saved_doc_clinic_slug') || 'default-clinic';
         if (isReceptionPage) return localStorage.getItem('saved_rec_clinic_slug') || 'default-clinic';
         return '';
+    }
+
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function generateReadablePassword(len = 8) {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+        const arr = new Uint32Array(len);
+        window.crypto.getRandomValues(arr);
+        let out = '';
+        for (let i = 0; i < len; i++) {
+            out += chars[arr[i] % chars.length];
+        }
+        return out;
     }
 
     function injectSecurityStyles() {
@@ -74,11 +94,48 @@
                 font-family: inherit;
                 font-size: 0.92rem;
                 transition: 0.2s;
+                display: inline-flex;
+                align-items: center;
+                gap: 7px;
             }
             #cf-header-settings-btn:hover {
                 border-color: var(--accent, #10b981);
                 color: var(--accent, #10b981);
             }
+            .cf-badge-count {
+                background: #ef4444;
+                color: #ffffff;
+                border-radius: 999px;
+                padding: 2px 8px;
+                font-size: 0.78rem;
+                font-weight: 900;
+            }
+            .cf-req-card {
+                background: #0f172a;
+                border: 1px solid #334155;
+                border-radius: 14px;
+                padding: 14px;
+                margin-bottom: 12px;
+                text-align: right;
+            }
+            .cf-req-head {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin-bottom: 8px;
+            }
+            .cf-req-tag {
+                font-size: 0.78rem;
+                font-weight: 800;
+                padding: 3px 9px;
+                border-radius: 999px;
+                background: #1e293b;
+                color: #38bdf8;
+                border: 1px solid #334155;
+            }
+            .cf-req-tag.warn { color: #fbbf24; }
             @media print {
                 #cf-sec-overlay,
                 #cf-pass-modal,
@@ -110,6 +167,7 @@
         window.location.reload();
     }
 
+    // شاشة تسجيل الدخول + طلب التفعيل الأولي + "نسيت كلمة المرور"
     function showAuthOverlay({ needsSetup, reasonMsg }) {
         injectSecurityStyles();
         removeExistingOverlay();
@@ -122,19 +180,18 @@
             doctor: {
                 loginTitle: '🩺 تسجيل دخول الطبيب',
                 loginSub: 'أدخل كلمة مرور الطبيب الخاصة بهذه الصفحة فقط',
-                setupTitle: '🆕 إنشاء كلمة مرور الطبيب',
-                setupSub: 'اختر كلمة مرور خاصة بحساب الطبيب لحماية ملفات المرضى (6 أحرف على الأقل)'
+                setupTitle: '🔒 الحساب بانتظار التفعيل من الإدارة',
+                setupSub: 'لحماية ملفات مرضاك، يتم تعيين كلمة المرور الأولى من طرف الأدمن فقط. أرسل طلب تفعيل لاستلام كلمة المرور.'
             },
             reception: {
                 loginTitle: '🖥️ تسجيل دخول مكتب الاستقبال',
                 loginSub: 'أدخل كلمة مرور الاستقبال الخاصة بهذه العيادة فقط',
-                setupTitle: '🆕 إنشاء كلمة مرور مكتب الاستقبال',
-                setupSub: 'اختر كلمة مرور مستقلة لمكتب الاستقبال (6 أحرف على الأقل)'
+                setupTitle: '🔒 الاستقبال بانتظار التفعيل من الإدارة',
+                setupSub: 'لحماية بيانات العيادة، يتم تعيين كلمة المرور الأولى لمكتب الاستقبال عبر الأدمن فقط.'
             }
         }[PAGE_TYPE];
 
-        const title = needsSetup ? labels.setupTitle : labels.loginTitle;
-        const subtitle = needsSetup ? labels.setupSub : labels.loginSub;
+        let mode = needsSetup && !isAdminPage ? 'setup_request' : 'login';
 
         const overlay = document.createElement('div');
         overlay.id = 'cf-sec-overlay';
@@ -142,106 +199,185 @@
         overlay.style.cssText =
             'position:fixed;inset:0;z-index:999999;background:rgba(15,23,42,0.95);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:20px;font-family:Tajawal,Arial,sans-serif;';
 
-        const confirmInputHtml = needsSetup
-            ? `<input id="cf-sec-pass-confirm" type="password" autocomplete="new-password" placeholder="أعد كتابة كلمة المرور للتأكيد..."
-                style="width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1.02rem;text-align:center;margin-bottom:12px;outline:none;font-family:inherit;">`
-            : '';
+        function renderCard() {
+            if (mode === 'login') {
+                const forgotBtnHtml = !isAdminPage
+                    ? `<button id="cf-sec-forgot-btn" type="button"
+                        style="margin-top:12px;background:transparent;border:none;color:#38bdf8;font-size:0.9rem;font-weight:800;cursor:pointer;text-decoration:underline;font-family:inherit;">
+                        ❓ نسيت كلمة المرور؟ طلب استعادة من الأدمن
+                       </button>`
+                    : '';
 
-        overlay.innerHTML = `
-            <div style="background:#1e293b;color:#f8fafc;border:2px solid #10b981;border-radius:22px;padding:30px 24px;width:100%;max-width:420px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
-                <div style="font-size:2.6rem;margin-bottom:8px;">${needsSetup ? '🔑' : '🛡️'}</div>
-                <h2 style="margin:0 0 8px;color:#10b981;font-size:1.35rem;">${title}</h2>
-                <p style="margin:0 0 18px;color:#94a3b8;font-size:0.9rem;font-weight:700;">${subtitle}</p>
-                <input id="cf-sec-pass" type="password" autocomplete="${needsSetup ? 'new-password' : 'current-password'}" placeholder="${needsSetup ? 'اكتب كلمة المرور الجديدة...' : 'أدخل كلمة المرور هنا...'}"
-                    style="width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1.05rem;text-align:center;margin-bottom:12px;outline:none;font-family:inherit;">
-                ${confirmInputHtml}
-                <div id="cf-sec-err" style="color:#f87171;font-size:0.88rem;font-weight:800;min-height:22px;margin-bottom:10px;"></div>
-                <button id="cf-sec-submit"
-                    style="width:100%;padding:14px;border:none;border-radius:12px;background:#10b981;color:#fff;font-size:1.05rem;font-weight:800;cursor:pointer;font-family:inherit;">
-                    ${needsSetup ? 'حفظ كلمة المرور والدخول' : 'دخول آمن'}
-                </button>
-            </div>
-        `;
+                overlay.innerHTML = `
+                    <div style="background:#1e293b;color:#f8fafc;border:2px solid #10b981;border-radius:22px;padding:30px 24px;width:100%;max-width:420px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+                        <div style="font-size:2.6rem;margin-bottom:8px;">🛡️</div>
+                        <h2 style="margin:0 0 8px;color:#10b981;font-size:1.35rem;">${labels.loginTitle}</h2>
+                        <p style="margin:0 0 18px;color:#94a3b8;font-size:0.9rem;font-weight:700;">${labels.loginSub}</p>
+                        <input id="cf-sec-pass" type="password" autocomplete="current-password" placeholder="أدخل كلمة المرور هنا..."
+                            style="width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1.05rem;text-align:center;margin-bottom:12px;outline:none;font-family:inherit;">
+                        <div id="cf-sec-err" style="color:#f87171;font-size:0.88rem;font-weight:800;min-height:22px;margin-bottom:10px;">${escapeHtml(reasonMsg || '')}</div>
+                        <button id="cf-sec-submit" type="button"
+                            style="width:100%;padding:14px;border:none;border-radius:12px;background:#10b981;color:#fff;font-size:1.05rem;font-weight:800;cursor:pointer;font-family:inherit;">
+                            دخول آمن
+                        </button>
+                        ${forgotBtnHtml}
+                    </div>
+                `;
 
-        document.body.appendChild(overlay);
+                const passInput = document.getElementById('cf-sec-pass');
+                const submitBtn = document.getElementById('cf-sec-submit');
+                const errBox = document.getElementById('cf-sec-err');
 
-        const passInput = document.getElementById('cf-sec-pass');
-        const confirmInput = document.getElementById('cf-sec-pass-confirm');
-        const submitBtn = document.getElementById('cf-sec-submit');
-        const errBox = document.getElementById('cf-sec-err');
-        if (reasonMsg) errBox.textContent = reasonMsg;
+                async function handleLogin() {
+                    const password = passInput.value;
+                    if (!password) {
+                        errBox.textContent = 'يرجى إدخال كلمة المرور.';
+                        return;
+                    }
+                    submitBtn.disabled = true;
+                    submitBtn.textContent = 'جاري التحقق...';
+                    errBox.textContent = '';
 
-        async function handleSubmit() {
-            const password = passInput.value;
-            if (!password) {
-                errBox.textContent = 'يرجى إدخال كلمة المرور.';
+                    try {
+                        let endpoint = '/api/admin/login';
+                        let payload = { password };
+                        if (isDoctorPage) {
+                            endpoint = '/api/auth/doctor-login';
+                            payload = { clinic_slug: getClinicSlug(), password };
+                        } else if (isReceptionPage) {
+                            endpoint = '/api/auth/reception-login';
+                            payload = { clinic_slug: getClinicSlug(), password };
+                        }
+
+                        const res = await originalFetch(endpoint, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            credentials: 'same-origin',
+                            body: JSON.stringify(payload)
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                            window.location.reload();
+                        } else {
+                            errBox.textContent = data.error || 'كلمة المرور غير صحيحة.';
+                            submitBtn.disabled = false;
+                            submitBtn.textContent = 'دخول آمن';
+                            passInput.select();
+                        }
+                    } catch (e) {
+                        errBox.textContent = 'تعذر الاتصال بالخادم.';
+                        submitBtn.disabled = false;
+                        submitBtn.textContent = 'دخول آمن';
+                    }
+                }
+
+                submitBtn.addEventListener('click', handleLogin);
+                passInput.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') handleLogin();
+                });
+
+                const forgotBtn = document.getElementById('cf-sec-forgot-btn');
+                if (forgotBtn) {
+                    forgotBtn.addEventListener('click', () => {
+                        reasonMsg = '';
+                        mode = 'forgot_request';
+                        renderCard();
+                    });
+                }
+                setTimeout(() => passInput.focus(), 60);
                 return;
             }
-            if (needsSetup) {
-                if (password.length < 6) {
-                    errBox.textContent = 'يجب أن تكون كلمة المرور 6 أحرف على الأقل.';
-                    return;
+
+            // واجهة طلب التفعيل الأولي أو استعادة كلمة المرور عبر الأدمن
+            const isInitial = mode === 'setup_request';
+            const cardTitle = isInitial ? labels.setupTitle : '🔑 استعادة كلمة المرور عبر الأدمن';
+            const cardSub = isInitial
+                ? labels.setupSub
+                : 'سيتم إرسال طلب فوري إلى لوحة الأدمن لتعيين كلمة مرور جديدة وتزويدك بها.';
+
+            overlay.innerHTML = `
+                <div style="background:#1e293b;color:#f8fafc;border:2px solid #f59e0b;border-radius:22px;padding:28px 24px;width:100%;max-width:430px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+                    <div style="font-size:2.5rem;margin-bottom:8px;">${isInitial ? '🔐' : '📩'}</div>
+                    <h2 style="margin:0 0 8px;color:#fbbf24;font-size:1.3rem;">${cardTitle}</h2>
+                    <p style="margin:0 0 16px;color:#94a3b8;font-size:0.9rem;font-weight:700;line-height:1.6;">${cardSub}</p>
+                    <input id="cf-req-note" type="text" maxlength="160" placeholder="اسمك أو رقم هاتفك للتأكيد (اختياري)..."
+                        style="width:100%;box-sizing:border-box;padding:13px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:0.98rem;text-align:center;margin-bottom:12px;outline:none;font-family:inherit;">
+                    <div id="cf-req-msg" style="font-size:0.9rem;font-weight:800;min-height:24px;margin-bottom:12px;line-height:1.5;"></div>
+                    <button id="cf-req-send" type="button"
+                        style="width:100%;padding:14px;border:none;border-radius:12px;background:#f59e0b;color:#0f172a;font-size:1.02rem;font-weight:900;cursor:pointer;font-family:inherit;">
+                        ${isInitial ? '📩 إرسال طلب تفعيل للأدمن' : '📩 إرسال طلب استعادة للأدمن'}
+                    </button>
+                    <button id="cf-req-back" type="button"
+                        style="margin-top:12px;width:100%;padding:11px;border:1px solid #334155;border-radius:12px;background:#0f172a;color:#cbd5e1;font-size:0.92rem;font-weight:800;cursor:pointer;font-family:inherit;">
+                        ${isInitial ? 'لدي كلمة المرور بالفعل — تسجيل الدخول' : '⬅️ رجوع لتسجيل الدخول'}
+                    </button>
+                </div>
+            `;
+
+            const noteInput = document.getElementById('cf-req-note');
+            const sendBtn = document.getElementById('cf-req-send');
+            const msgBox = document.getElementById('cf-req-msg');
+
+            sendBtn.addEventListener('click', async () => {
+                sendBtn.disabled = true;
+                sendBtn.textContent = 'جاري إرسال الطلب...';
+                msgBox.textContent = '';
+                try {
+                    const res = await originalFetch('/api/auth/request-reset', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({
+                            page: PAGE_TYPE,
+                            clinic_slug: getClinicSlug(),
+                            note: noteInput.value.trim(),
+                            request_kind: isInitial ? 'initial_setup' : 'forgot'
+                        })
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok) {
+                        msgBox.style.color = '#34d399';
+                        msgBox.textContent = '✔️ ' + (data.message || 'تم إرسال الطلب للأدمن بنجاح.');
+                        sendBtn.textContent = '✔️ تم إرسال الطلب';
+                    } else {
+                        msgBox.style.color = '#f87171';
+                        msgBox.textContent = data.error || 'تعذر إرسال الطلب.';
+                        sendBtn.disabled = false;
+                        sendBtn.textContent = isInitial ? '📩 إرسال طلب تفعيل للأدمن' : '📩 إرسال طلب استعادة للأدمن';
+                    }
+                } catch {
+                    msgBox.style.color = '#f87171';
+                    msgBox.textContent = 'تعذر الاتصال بالخادم.';
+                    sendBtn.disabled = false;
+                    sendBtn.textContent = isInitial ? '📩 إرسال طلب تفعيل للأدمن' : '📩 إرسال طلب استعادة للأدمن';
                 }
-                if (confirmInput && password !== confirmInput.value) {
-                    errBox.textContent = 'كلمتا المرور غير متطابقتين.';
-                    return;
-                }
-            }
+            });
 
-            submitBtn.disabled = true;
-            submitBtn.textContent = 'جاري التحقق...';
-            errBox.textContent = '';
-
-            try {
-                let endpoint = '/api/admin/login';
-                let payload = { password };
-
-                if (needsSetup) {
-                    endpoint = '/api/auth/setup-password';
-                    payload = { page: PAGE_TYPE, clinic_slug: getClinicSlug(), new_password: password };
-                } else if (isDoctorPage) {
-                    endpoint = '/api/auth/doctor-login';
-                    payload = { clinic_slug: getClinicSlug(), password };
-                } else if (isReceptionPage) {
-                    endpoint = '/api/auth/reception-login';
-                    payload = { clinic_slug: getClinicSlug(), password };
-                }
-
-                const res = await originalFetch(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    credentials: 'same-origin',
-                    body: JSON.stringify(payload)
-                });
-                const data = await res.json().catch(() => ({}));
-                if (res.ok) {
-                    window.location.reload();
-                } else {
-                    errBox.textContent = data.error || 'كلمة المرور غير صحيحة.';
-                    submitBtn.disabled = false;
-                    submitBtn.textContent = needsSetup ? 'حفظ كلمة المرور والدخول' : 'دخول آمن';
-                    passInput.select();
-                }
-            } catch (e) {
-                errBox.textContent = 'تعذر الاتصال بالخادم.';
-                submitBtn.disabled = false;
-                submitBtn.textContent = needsSetup ? 'حفظ كلمة المرور والدخول' : 'دخول آمن';
-            }
-        }
-
-        submitBtn.addEventListener('click', handleSubmit);
-        passInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                if (confirmInput) confirmInput.focus();
-                else handleSubmit();
-            }
-        });
-        if (confirmInput) {
-            confirmInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') handleSubmit();
+            document.getElementById('cf-req-back').addEventListener('click', () => {
+                mode = 'login';
+                renderCard();
             });
         }
-        setTimeout(() => passInput.focus(), 80);
+
+        document.body.appendChild(overlay);
+        renderCard();
+    }
+
+    async function refreshAdminPendingCount() {
+        if (!isAdminPage) return;
+        try {
+            const res = await originalFetch('/api/admin/reset-requests', { credentials: 'same-origin' });
+            if (!res.ok) return;
+            const data = await res.json();
+            pendingResetCount = parseInt(data.pending_count || 0, 10);
+
+            const headerBtn = document.getElementById('cf-header-settings-btn');
+            if (headerBtn) {
+                headerBtn.innerHTML = pendingResetCount > 0
+                    ? `⚙️ الإعدادات <span class="cf-badge-count">${pendingResetCount}</span>`
+                    : '⚙️ الإعدادات';
+            }
+        } catch {}
     }
 
     function openSettingsHubModal() {
@@ -254,17 +390,22 @@
         hub.style.cssText =
             'position:fixed;inset:0;z-index:999997;background:rgba(15,23,42,0.78);backdrop-filter:blur(5px);display:flex;align-items:center;justify-content:center;padding:20px;font-family:Tajawal,Arial,sans-serif;';
 
-        const adminResetBtnHtml = isAdminPage
-            ? `<button id="cf-hub-reset" style="width:100%;padding:13px;margin-bottom:10px;border:none;border-radius:12px;background:#3b82f6;color:#fff;font-size:1rem;font-weight:800;cursor:pointer;font-family:inherit;">🛠️ تعيين كلمة سر طبيب أو استقبال</button>`
+        const badgeHtml = pendingResetCount > 0
+            ? ` <span class="cf-badge-count" style="margin-right:6px;">${pendingResetCount}</span>`
+            : '';
+
+        const adminBtnsHtml = isAdminPage
+            ? `<button id="cf-hub-requests" style="width:100%;padding:13px;margin-bottom:10px;border:none;border-radius:12px;background:#f59e0b;color:#0f172a;font-size:1rem;font-weight:900;cursor:pointer;font-family:inherit;">📩 طلبات استعادة كلمة السر${badgeHtml}</button>
+               <button id="cf-hub-reset" style="width:100%;padding:13px;margin-bottom:10px;border:none;border-radius:12px;background:#3b82f6;color:#fff;font-size:1rem;font-weight:800;cursor:pointer;font-family:inherit;">🛠️ تعيين كلمة سر طبيب أو استقبال</button>`
             : '';
 
         hub.innerHTML = `
-            <div style="background:#1e293b;color:#f8fafc;border:2px solid #10b981;border-radius:20px;padding:26px 22px;width:100%;max-width:400px;text-align:center;position:relative;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+            <div style="background:#1e293b;color:#f8fafc;border:2px solid #10b981;border-radius:20px;padding:26px 22px;width:100%;max-width:410px;text-align:center;position:relative;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
                 <button id="cf-hub-close" style="position:absolute;top:14px;left:14px;background:#0f172a;color:#fff;border:1px solid #334155;width:32px;height:32px;border-radius:50%;cursor:pointer;font-weight:bold;">✕</button>
                 <div style="font-size:2.1rem;margin-bottom:6px;">⚙️</div>
                 <h3 style="margin:0 0 18px;color:#10b981;font-size:1.25rem;">إعدادات الأمان والجلسة</h3>
+                ${adminBtnsHtml}
                 <button id="cf-hub-pass" style="width:100%;padding:13px;margin-bottom:10px;border:none;border-radius:12px;background:#10b981;color:#fff;font-size:1rem;font-weight:800;cursor:pointer;font-family:inherit;">🔑 تغيير كلمة المرور</button>
-                ${adminResetBtnHtml}
                 <button id="cf-hub-lock" style="width:100%;padding:13px;border:none;border-radius:12px;background:#ef4444;color:#fff;font-size:1rem;font-weight:800;cursor:pointer;font-family:inherit;">🔒 قفل الجلسة (تسجيل الخروج)</button>
             </div>
         `;
@@ -279,12 +420,173 @@
             openChangePasswordModal();
         };
         if (isAdminPage) {
+            document.getElementById('cf-hub-requests').onclick = () => {
+                hub.remove();
+                openAdminResetRequestsModal();
+            };
             document.getElementById('cf-hub-reset').onclick = () => {
                 hub.remove();
                 openAdminResetModal();
             };
         }
         document.getElementById('cf-hub-lock').onclick = () => doLogout();
+    }
+
+    // نافذة طلبات الاستعادة الواردة من الأطباء ومكاتب الاستقبال (للأدمن فقط)
+    async function openAdminResetRequestsModal() {
+        const existing = document.getElementById('cf-pass-modal');
+        if (existing) existing.remove();
+
+        const modal = document.createElement('div');
+        modal.id = 'cf-pass-modal';
+        modal.setAttribute('dir', 'rtl');
+        modal.style.cssText =
+            'position:fixed;inset:0;z-index:999998;background:rgba(15,23,42,0.84);backdrop-filter:blur(5px);display:flex;align-items:center;justify-content:center;padding:16px;font-family:Tajawal,Arial,sans-serif;';
+
+        modal.innerHTML = `
+            <div style="background:#1e293b;color:#f8fafc;border:2px solid #f59e0b;border-radius:20px;padding:24px 20px;width:100%;max-width:540px;max-height:86vh;overflow-y:auto;text-align:center;position:relative;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+                <button id="cf-rr-close" style="position:absolute;top:14px;left:14px;background:#0f172a;color:#fff;border:1px solid #334155;width:32px;height:32px;border-radius:50%;cursor:pointer;font-weight:bold;">✕</button>
+                <h3 style="margin:0 0 6px;color:#fbbf24;font-size:1.25rem;">📩 طلبات استعادة وتفعيل كلمات المرور</h3>
+                <p style="margin:0 0 16px;color:#94a3b8;font-size:0.86rem;font-weight:700;">عيّن كلمة مرور جديدة لأي طلب ثم انسخها وأرسلها للطبيب أو الاستقبال</p>
+                <div id="cf-rr-body" style="min-height:80px;">جاري التحميل...</div>
+            </div>
+        `;
+
+        document.body.appendChild(modal);
+        document.getElementById('cf-rr-close').onclick = () => modal.remove();
+        modal.addEventListener('click', (e) => { if (e.target === modal) modal.remove(); });
+
+        const bodyEl = document.getElementById('cf-rr-body');
+
+        async function loadRequests() {
+            try {
+                const res = await originalFetch('/api/admin/reset-requests', { credentials: 'same-origin' });
+                const data = await res.json();
+                if (!res.ok) {
+                    bodyEl.innerHTML = `<div style="color:#f87171;font-weight:800;">${escapeHtml(data.error || 'تعذر التحميل')}</div>`;
+                    return;
+                }
+
+                pendingResetCount = data.pending_count || 0;
+                refreshAdminPendingCount();
+
+                if (!data.pending || data.pending.length === 0) {
+                    bodyEl.innerHTML = `
+                        <div style="padding:26px 12px;color:#94a3b8;font-weight:700;">
+                            ✅ لا توجد طلبات استعادة معلقة حالياً.
+                        </div>
+                    `;
+                    return;
+                }
+
+                bodyEl.innerHTML = data.pending.map((item) => {
+                    const typeBadge = item.account_type === 'doctor' ? '🩺 طبيب' : '🖥️ استقبال';
+                    const kindBadge = item.request_kind === 'initial_setup' ? 'تفعيل لأول مرة' : 'نسيت كلمة السر';
+                    const timeStr = item.created_at ? new Date(item.created_at).toLocaleString('ar-DZ') : '';
+                    const noteHtml = item.requester_note
+                        ? `<div style="font-size:0.84rem;color:#e2e8f0;margin:6px 0;">📝 ملاحظة: <strong>${escapeHtml(item.requester_note)}</strong></div>`
+                        : '';
+                    return `
+                        <div class="cf-req-card" data-req-id="${item.id}">
+                            <div class="cf-req-head">
+                                <div style="font-weight:900;font-size:1rem;color:#fff;">${escapeHtml(item.clinic_name || item.clinic_slug)} <span style="color:#94a3b8;font-size:0.82rem;">(${escapeHtml(item.clinic_slug)})</span></div>
+                                <div style="display:flex;gap:6px;">
+                                    <span class="cf-req-tag">${typeBadge}</span>
+                                    <span class="cf-req-tag warn">${kindBadge}</span>
+                                </div>
+                            </div>
+                            ${noteHtml}
+                            <div style="font-size:0.78rem;color:#94a3b8;margin-bottom:10px;">🕒 ${escapeHtml(timeStr)}</div>
+                            <div style="display:flex;gap:6px;margin-bottom:8px;">
+                                <input type="text" class="cf-rr-input" placeholder="اكتب كلمة مرور جديدة (6 أحرف فأكثر)..."
+                                    style="flex:1;padding:10px;border-radius:10px;border:1px solid #334155;background:#1e293b;color:#fff;font-size:0.95rem;text-align:center;font-family:inherit;">
+                                <button type="button" class="cf-rr-gen"
+                                    style="padding:10px 12px;border:none;border-radius:10px;background:#334155;color:#fff;font-weight:800;cursor:pointer;font-family:inherit;">🎲 توليد</button>
+                            </div>
+                            <div class="cf-rr-status" style="font-size:0.84rem;font-weight:800;min-height:18px;margin-bottom:6px;"></div>
+                            <div style="display:flex;gap:8px;">
+                                <button type="button" class="cf-rr-save"
+                                    style="flex:1;padding:10px;border:none;border-radius:10px;background:#10b981;color:#fff;font-weight:800;cursor:pointer;font-family:inherit;">✅ حفظ وتعيين</button>
+                                <button type="button" class="cf-rr-del"
+                                    style="padding:10px 14px;border:none;border-radius:10px;background:#ef4444;color:#fff;font-weight:800;cursor:pointer;font-family:inherit;">🗑️ تجاهل</button>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+
+                bodyEl.querySelectorAll('.cf-req-card').forEach((card) => {
+                    const reqId = Number(card.getAttribute('data-req-id'));
+                    const input = card.querySelector('.cf-rr-input');
+                    const genBtn = card.querySelector('.cf-rr-gen');
+                    const saveBtn = card.querySelector('.cf-rr-save');
+                    const delBtn = card.querySelector('.cf-rr-del');
+                    const stEl = card.querySelector('.cf-rr-status');
+
+                    genBtn.onclick = () => {
+                        input.value = generateReadablePassword(8);
+                        input.select();
+                    };
+
+                    saveBtn.onclick = async () => {
+                        const newPass = input.value.trim();
+                        if (newPass.length < 6) {
+                            stEl.style.color = '#f87171';
+                            stEl.textContent = 'يجب أن تكون كلمة المرور 6 أحرف على الأقل.';
+                            return;
+                        }
+                        saveBtn.disabled = true;
+                        saveBtn.textContent = 'جاري الحفظ...';
+                        try {
+                            const r = await originalFetch('/api/admin/resolve-reset-request', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                credentials: 'same-origin',
+                                body: JSON.stringify({ request_id: reqId, new_password: newPass })
+                            });
+                            const d = await r.json().catch(() => ({}));
+                            if (r.ok) {
+                                try { await navigator.clipboard.writeText(newPass); } catch {}
+                                card.innerHTML = `
+                                    <div style="color:#34d399;font-weight:800;margin-bottom:8px;">✔️ ${escapeHtml(d.message || 'تم التعيين بنجاح')}</div>
+                                    <div style="background:#1e293b;padding:10px;border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                                        <span style="font-size:1rem;font-weight:900;color:#fbbf24;letter-spacing:1px;">${escapeHtml(newPass)}</span>
+                                        <button type="button" class="cf-copy-new" style="padding:7px 12px;border:none;border-radius:8px;background:#3b82f6;color:#fff;font-weight:800;cursor:pointer;font-family:inherit;">📋 نسخ</button>
+                                    </div>
+                                `;
+                                card.querySelector('.cf-copy-new').onclick = async () => {
+                                    try { await navigator.clipboard.writeText(newPass); } catch {}
+                                    card.querySelector('.cf-copy-new').textContent = '✔️ تم النسخ';
+                                };
+                                refreshAdminPendingCount();
+                            } else {
+                                stEl.style.color = '#f87171';
+                                stEl.textContent = d.error || 'تعذر الحفظ.';
+                                saveBtn.disabled = false;
+                                saveBtn.textContent = '✅ حفظ وتعيين';
+                            }
+                        } catch {
+                            stEl.style.color = '#f87171';
+                            stEl.textContent = 'تعذر الاتصال بالخادم.';
+                            saveBtn.disabled = false;
+                            saveBtn.textContent = '✅ حفظ وتعيين';
+                        }
+                    };
+
+                    delBtn.onclick = async () => {
+                        delBtn.disabled = true;
+                        await originalFetch(`/api/admin/reset-requests/${reqId}`, {
+                            method: 'DELETE',
+                            credentials: 'same-origin'
+                        });
+                        loadRequests();
+                    };
+                });
+            } catch {
+                bodyEl.innerHTML = '<div style="color:#f87171;font-weight:800;">تعذر الاتصال بالخادم.</div>';
+            }
+        }
+
+        loadRequests();
     }
 
     function openChangePasswordModal() {
@@ -385,7 +687,8 @@
         });
     }
 
-    function openAdminResetModal() {
+    // نافذة تعيين كلمة مرور مباشرة لأي طبيب أو مكتب استقبال مع قائمة جاهزة للعيادات
+    async function openAdminResetModal() {
         const existing = document.getElementById('cf-pass-modal');
         if (existing) existing.remove();
 
@@ -396,23 +699,30 @@
             'position:fixed;inset:0;z-index:999998;background:rgba(15,23,42,0.82);backdrop-filter:blur(5px);display:flex;align-items:center;justify-content:center;padding:20px;font-family:Tajawal,Arial,sans-serif;';
 
         modal.innerHTML = `
-            <div style="background:#1e293b;color:#f8fafc;border:2px solid #3b82f6;border-radius:20px;padding:26px 22px;width:100%;max-width:420px;text-align:center;position:relative;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+            <div style="background:#1e293b;color:#f8fafc;border:2px solid #3b82f6;border-radius:20px;padding:26px 22px;width:100%;max-width:440px;text-align:center;position:relative;box-shadow:0 20px 50px rgba(0,0,0,0.45);">
                 <button id="cf-rm-close" style="position:absolute;top:14px;left:14px;background:#0f172a;color:#fff;border:1px solid #334155;width:32px;height:32px;border-radius:50%;cursor:pointer;font-weight:bold;">✕</button>
                 <h3 style="margin:0 0 12px;color:#3b82f6;font-size:1.2rem;">🛠️ تعيين كلمة مرور طبيب أو استقبال</h3>
-                <p style="margin:0 0 14px;color:#94a3b8;font-size:0.84rem;font-weight:700;">استخدمها فقط إذا نسي الطبيب أو الممرضة كلمة مرورهم</p>
                 <select id="cf-rm-type"
                     style="width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:0.98rem;margin-bottom:10px;outline:none;font-family:inherit;font-weight:700;">
                     <option value="doctor">🩺 حساب الطبيب</option>
                     <option value="reception">🖥️ حساب مكتب الاستقبال</option>
                 </select>
-                <input id="cf-rm-slug" type="text" placeholder="رابط الطبيب أو العيادة (مثال: azhar)..."
-                    style="width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1rem;text-align:center;margin-bottom:10px;outline:none;font-family:inherit;">
-                <input id="cf-rm-pass" type="password" placeholder="كلمة المرور الجديدة (6 أحرف فأكثر)..."
-                    style="width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1rem;text-align:center;margin-bottom:10px;outline:none;font-family:inherit;">
+                <select id="cf-rm-picker"
+                    style="width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:0.95rem;margin-bottom:10px;outline:none;font-family:inherit;font-weight:700;">
+                    <option value="">جاري تحميل العيادات والأطباء...</option>
+                </select>
+                <input id="cf-rm-slug" type="text" placeholder="أو اكتب رابط الطبيب/العيادة يدوياً..."
+                    style="width:100%;box-sizing:border-box;padding:11px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:0.95rem;text-align:center;margin-bottom:10px;outline:none;font-family:inherit;">
+                <div style="display:flex;gap:6px;margin-bottom:10px;">
+                    <input id="cf-rm-pass" type="text" placeholder="كلمة المرور الجديدة (6 أحرف فأكثر)..."
+                        style="flex:1;box-sizing:border-box;padding:12px;border-radius:12px;border:2px solid #334155;background:#0f172a;color:#fff;font-size:1rem;text-align:center;outline:none;font-family:inherit;">
+                    <button id="cf-rm-gen" type="button"
+                        style="padding:12px 14px;border:none;border-radius:12px;background:#334155;color:#fff;font-weight:800;cursor:pointer;font-family:inherit;">🎲 توليد</button>
+                </div>
                 <div id="cf-rm-msg" style="font-size:0.88rem;font-weight:800;min-height:22px;margin-bottom:10px;"></div>
                 <button id="cf-rm-save"
                     style="width:100%;padding:13px;border:none;border-radius:12px;background:#3b82f6;color:#fff;font-size:1rem;font-weight:800;cursor:pointer;font-family:inherit;">
-                    💾 حفظ كلمة المرور
+                    💾 حفظ ونسخ كلمة المرور
                 </button>
             </div>
         `;
@@ -422,17 +732,68 @@
         document.getElementById('cf-rm-close').onclick = () => modal.remove();
         modal.addEventListener('click', (e) => { if (e.target === modal) modal.remove(); });
 
+        const typeSelect = document.getElementById('cf-rm-type');
+        const picker = document.getElementById('cf-rm-picker');
+        const slugInput = document.getElementById('cf-rm-slug');
+        const passInput = document.getElementById('cf-rm-pass');
         const saveBtn = document.getElementById('cf-rm-save');
         const msgBox = document.getElementById('cf-rm-msg');
 
+        let clinicsData = [];
+
+        function renderPickerOptions() {
+            const mode = typeSelect.value;
+            const opts = ['<option value="">-- اختر من القائمة --</option>'];
+            if (mode === 'reception') {
+                for (const c of clinicsData) {
+                    opts.push(`<option value="${escapeHtml(c.slug)}">🏥 ${escapeHtml(c.name)} (${escapeHtml(c.slug)})</option>`);
+                }
+            } else {
+                for (const c of clinicsData) {
+                    if (Array.isArray(c.sub_doctors) && c.sub_doctors.length > 0) {
+                        for (const d of c.sub_doctors) {
+                            opts.push(`<option value="${escapeHtml(d.slug)}">🩺 ${escapeHtml(d.name)} — ${escapeHtml(c.name)} (${escapeHtml(d.slug)})</option>`);
+                        }
+                    } else {
+                        opts.push(`<option value="${escapeHtml(c.slug)}">🩺 ${escapeHtml(c.name)} (${escapeHtml(c.slug)})</option>`);
+                    }
+                }
+            }
+            picker.innerHTML = opts.join('');
+        }
+
+        try {
+            const cRes = await originalFetch('/api/admin/clinics', { credentials: 'same-origin' });
+            if (cRes.ok) {
+                clinicsData = await cRes.json();
+                renderPickerOptions();
+            } else {
+                picker.innerHTML = '<option value="">اكتب الرابط يدوياً بالأسفل</option>';
+            }
+        } catch {
+            picker.innerHTML = '<option value="">اكتب الرابط يدوياً بالأسفل</option>';
+        }
+
+        typeSelect.addEventListener('change', () => {
+            slugInput.value = '';
+            renderPickerOptions();
+        });
+        picker.addEventListener('change', () => {
+            if (picker.value) slugInput.value = picker.value;
+        });
+        document.getElementById('cf-rm-gen').onclick = () => {
+            passInput.value = generateReadablePassword(8);
+            passInput.select();
+        };
+
         saveBtn.addEventListener('click', async () => {
-            const target_type = document.getElementById('cf-rm-type').value;
-            const clinic_slug = document.getElementById('cf-rm-slug').value.trim();
-            const new_password = document.getElementById('cf-rm-pass').value;
+            const target_type = typeSelect.value;
+            const clinic_slug = (slugInput.value || picker.value || '').trim();
+            const new_password = passInput.value.trim();
 
             if (!clinic_slug || new_password.length < 6) {
                 msgBox.style.color = '#f87171';
-                msgBox.textContent = 'أدخل رابط العيادة/الطبيب وكلمة مرور لا تقل عن 6 أحرف.';
+                msgBox.textContent = 'اختر العيادة/الطبيب وأدخل كلمة مرور لا تقل عن 6 أحرف.';
                 return;
             }
 
@@ -448,20 +809,22 @@
                 });
                 const data = await res.json().catch(() => ({}));
                 if (res.ok) {
+                    try { await navigator.clipboard.writeText(new_password); } catch {}
                     msgBox.style.color = '#34d399';
-                    msgBox.textContent = '✔️ ' + (data.message || 'تم التحديث بنجاح');
-                    setTimeout(() => modal.remove(), 1400);
+                    msgBox.textContent = '✔️ ' + (data.message || 'تم التحديث بنجاح') + ' (تم نسخ كلمة المرور)';
+                    refreshAdminPendingCount();
+                    setTimeout(() => modal.remove(), 1800);
                 } else {
                     msgBox.style.color = '#f87171';
                     msgBox.textContent = data.error || 'تعذر التحديث.';
                     saveBtn.disabled = false;
-                    saveBtn.textContent = '💾 حفظ كلمة المرور';
+                    saveBtn.textContent = '💾 حفظ ونسخ كلمة المرور';
                 }
             } catch (e) {
                 msgBox.style.color = '#f87171';
                 msgBox.textContent = 'تعذر الاتصال بالخادم.';
                 saveBtn.disabled = false;
-                saveBtn.textContent = '💾 حفظ كلمة المرور';
+                saveBtn.textContent = '💾 حفظ ونسخ كلمة المرور';
             }
         });
     }
@@ -480,7 +843,6 @@
         return null;
     }
 
-    // إخفاء لوحة كلمة المرور القديمة المكررة في صفحة الطبيب مع الحفاظ على باقي الإعدادات
     function hideOldDoctorPasswordPanel(container) {
         if (!isDoctorPage || !container) return;
 
@@ -506,9 +868,7 @@
                 const controls = Array.from(curr.querySelectorAll('input, select, textarea'));
                 const hasOtherControls = controls.some((c) => !passSet.has(c) && c.type !== 'hidden');
                 if (hasOtherControls) break;
-
                 if (curr.querySelectorAll('button').length > 3) break;
-
                 target = curr;
                 curr = curr.parentElement;
             }
@@ -570,6 +930,11 @@
             btn.textContent = '⚙️ الإعدادات';
             btn.addEventListener('click', openSettingsHubModal);
             headerTarget.appendChild(btn);
+
+            if (isAdminPage) {
+                refreshAdminPendingCount();
+                setInterval(refreshAdminPendingCount, 45000);
+            }
         }
     }
 

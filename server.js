@@ -36,6 +36,128 @@ const io = new Server(server, {
     }
 });
 
+// ======================== توقيت الجزائر الثابت ========================
+
+const DZ_TODAY = "(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Algiers')::date";
+
+function getAlgeriaTodayStr() {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Algiers',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(new Date());
+}
+
+function toDateOnlyStr(val) {
+    if (!val) return '';
+    if (val instanceof Date) {
+        const y = val.getFullYear();
+        const m = String(val.getMonth() + 1).padStart(2, '0');
+        const d = String(val.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
+    return String(val).slice(0, 10);
+}
+
+function isSubscriptionExpired(subEnd) {
+    const subStr = toDateOnlyStr(subEnd);
+    if (!subStr) return false;
+    return subStr < getAlgeriaTodayStr();
+}
+
+// ======================== نظام الغرف في Socket.io ========================
+
+const parentSlugCache = new Map();
+
+async function getParentSlugFor(slug) {
+    if (!slug) return null;
+    if (parentSlugCache.has(slug)) return parentSlugCache.get(slug);
+    try {
+        const res = await db.query(
+            `SELECT p.slug as parent_slug
+             FROM clinics c
+             LEFT JOIN clinics p ON c.parent_id::text = p.id::text
+             WHERE c.slug = $1`,
+            [slug]
+        );
+        const parentSlug = res.rows.length > 0 ? (res.rows[0].parent_slug || null) : null;
+        parentSlugCache.set(slug, parentSlug);
+        return parentSlug;
+    } catch {
+        return null;
+    }
+}
+
+function extractSlugFromSocket(socket) {
+    const qSlug = cleanSlug(socket.handshake && socket.handshake.query && socket.handshake.query.clinic);
+    if (qSlug) return qSlug;
+    const referer = socket.handshake && socket.handshake.headers && socket.handshake.headers.referer;
+    if (referer) {
+        try {
+            const parsed = new URL(referer);
+            return cleanSlug(parsed.searchParams.get('clinic'));
+        } catch {}
+    }
+    return '';
+}
+
+async function joinSocketToClinic(socket, rawSlug) {
+    const slug = cleanSlug(rawSlug);
+    if (!slug) {
+        socket.join('clinic:unscoped');
+        return;
+    }
+    socket.leave('clinic:unscoped');
+    socket.join(`clinic:${slug}`);
+    try {
+        const res = await db.query('SELECT id, slug, is_main FROM clinics WHERE slug = $1', [slug]);
+        if (res.rows.length > 0 && res.rows[0].is_main) {
+            socket.join(`clinic:main:${slug}`);
+        }
+    } catch {}
+}
+
+async function emitToClinic(slug, eventName, payload) {
+    const clean = cleanSlug(slug);
+    if (!clean) {
+        io.emit(eventName, payload);
+        return;
+    }
+    const rooms = [`clinic:${clean}`, `clinic:main:${clean}`, 'clinic:unscoped'];
+    const parentSlug = await getParentSlugFor(clean);
+    if (parentSlug) {
+        rooms.push(`clinic:main:${parentSlug}`);
+    }
+    io.to(rooms).emit(eventName, payload);
+}
+
+async function emitToClinicFamily(mainIdOrSlug, eventName, payload) {
+    try {
+        const res = await db.query(
+            'SELECT slug FROM clinics WHERE id::text = $1::text OR parent_id::text = $1::text OR slug = $1',
+            [String(mainIdOrSlug)]
+        );
+        const rooms = new Set(['clinic:unscoped']);
+        for (const r of res.rows) {
+            rooms.add(`clinic:${r.slug}`);
+            rooms.add(`clinic:main:${r.slug}`);
+        }
+        io.to(Array.from(rooms)).emit(eventName, payload);
+    } catch {
+        io.emit(eventName, payload);
+    }
+}
+
+io.on('connection', (socket) => {
+    const initialSlug = extractSlugFromSocket(socket);
+    joinSocketToClinic(socket, initialSlug);
+
+    socket.on('join_clinic', (rawSlug) => {
+        joinSocketToClinic(socket, rawSlug);
+    });
+});
+
 // ======================== طبقات الأمان والتشفير ========================
 
 const SESSION_SECRET =
@@ -214,7 +336,7 @@ function createRateLimiter({ windowMs, max, message, skip, keyGenerator, onlyCou
         }
     }, Math.min(windowMs, 5 * 60 * 1000)).unref();
 
-    return (req, res, next) => {
+    const middleware = (req, res, next) => {
         if (skip && skip(req)) return next();
         const ip = req.ip || req.socket.remoteAddress || 'unknown';
         const key = keyGenerator ? keyGenerator(req, ip) : ip;
@@ -265,6 +387,14 @@ function createRateLimiter({ windowMs, max, message, skip, keyGenerator, onlyCou
         }
         next();
     };
+
+    middleware.clearBySuffix = (suffix) => {
+        for (const k of hits.keys()) {
+            if (k.endsWith(suffix)) hits.delete(k);
+        }
+    };
+
+    return middleware;
 }
 
 const globalApiLimiter = createRateLimiter({
@@ -294,6 +424,13 @@ const authBruteForceLimiter = createRateLimiter({
     message: 'تم حظر محاولات الدخول لهذا الحساب مؤقتاً لمدة 15 دقيقة بسبب تكرار كلمة المرور الخاطئة.'
 });
 
+const resetRequestLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    keyGenerator: (req, ip) => `${ip}::reset::${cleanSlug(req.body && req.body.clinic_slug) || 'any'}`,
+    message: 'تم إرسال طلب استعادة مسبقاً، يرجى الانتظار والتواصل مع الإدارة.'
+});
+
 const publicBookingLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 5,
@@ -301,7 +438,7 @@ const publicBookingLimiter = createRateLimiter({
     skip: (req) => Boolean(req.sessions && (req.sessions.reception || req.sessions.doctor))
 });
 
-// ترويسات الأمان HTTP
+// ترويسات الأمان HTTP (متوافقة مع QR والشاشات)
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -395,7 +532,7 @@ function requireDoctorOrReceptionForSlug(getSlugFn) {
     };
 }
 
-// حقن حارس الأمان قبل آخر </body> فقط حتى لا تتأثر أكواد الطباعة
+// حقن حارس الأمان قبل آخر </body> فقط
 app.get(['/admin.html', '/doctor.html', '/reception.html'], (req, res, next) => {
     const filePath = path.join(__dirname, 'public', path.basename(req.path));
     fs.readFile(filePath, 'utf8', (err, html) => {
@@ -485,7 +622,7 @@ app.get('/manifest/doctor.json', (req, res) => {
 app.get('/api/health', async (req, res) => {
     try {
         await db.query('SELECT 1');
-        res.json({ ok: true, db: 'connected', uptime_seconds: Math.floor(process.uptime()) });
+        res.json({ ok: true, db: 'connected', timezone: 'Africa/Algiers', uptime_seconds: Math.floor(process.uptime()) });
     } catch (err) {
         console.error('Health check DB error:', err.message);
         res.status(500).json({ ok: false, db: 'error' });
@@ -500,6 +637,17 @@ const initDB = async (retries = 3) => {
                 value TEXT NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS password_reset_requests (
+                id SERIAL PRIMARY KEY,
+                clinic_slug VARCHAR(255) NOT NULL,
+                clinic_name VARCHAR(255) DEFAULT '',
+                account_type VARCHAR(30) NOT NULL,
+                requester_note VARCHAR(255) DEFAULT '',
+                request_kind VARCHAR(30) DEFAULT 'forgot',
+                status VARCHAR(20) DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TIMESTAMP DEFAULT NULL
+            );
             CREATE TABLE IF NOT EXISTS clinics (
                 id SERIAL PRIMARY KEY,
                 name VARCHAR(255) NOT NULL,
@@ -507,7 +655,7 @@ const initDB = async (retries = 3) => {
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 is_main BOOLEAN DEFAULT true,
                 parent_id TEXT DEFAULT NULL,
-                subscription_end DATE DEFAULT (CURRENT_DATE + INTERVAL '1 month'),
+                subscription_end DATE DEFAULT ((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Algiers')::date + INTERVAL '1 month')::date,
                 phone VARCHAR(50) DEFAULT '',
                 email VARCHAR(255) DEFAULT '',
                 address VARCHAR(255) DEFAULT '',
@@ -574,8 +722,9 @@ const initDB = async (retries = 3) => {
         await db.query(`CREATE INDEX IF NOT EXISTS idx_clinics_parent ON clinics(parent_id);`);
         await db.query(`CREATE INDEX IF NOT EXISTS idx_queues_clinic_date ON queues(clinic_id, queue_date);`);
         await db.query(`CREATE INDEX IF NOT EXISTS idx_records_slug ON patient_records(clinic_slug);`);
+        await db.query(`CREATE INDEX IF NOT EXISTS idx_reset_req_status ON password_reset_requests(status, created_at DESC);`);
 
-        console.log('🚀 قاعدة البيانات جاهزة مع فصل كامل لكلمات المرور!');
+        console.log('🚀 قاعدة البيانات جاهزة بتوقيت الجزائر مع غرف Socket.io واستعادة كلمات المرور!');
     } catch (e) {
         console.error('❌ خطأ في تهيئة قاعدة البيانات:', e.message);
         if (retries > 0) {
@@ -613,7 +762,7 @@ async function resolveMainClinicRow(clinicRow) {
     if (!clinicRow) return null;
     if (!clinicRow.is_main && clinicRow.parent_id) {
         const parentRes = await db.query(
-            'SELECT id, slug, is_main, parent_id, password, reception_password FROM clinics WHERE id::text = $1::text',
+            'SELECT id, name, slug, is_main, parent_id, password, reception_password FROM clinics WHERE id::text = $1::text',
             [clinicRow.parent_id]
         );
         if (parentRes.rows.length > 0) return parentRes.rows[0];
@@ -628,7 +777,7 @@ async function getReceptionAllowedSlugs(mainRow) {
     return Array.from(slugs);
 }
 
-// ======================== مسارات الدخول وتغيير كلمة المرور لكل صفحة ========================
+// ======================== مسارات الدخول واستعادة وتغيير كلمة المرور ========================
 
 app.get('/api/auth/me', async (req, res) => {
     try {
@@ -693,7 +842,7 @@ app.post('/api/auth/logout', (req, res) => {
     res.json({ ok: true });
 });
 
-// 1) دخول الأدمن (بكود الأدمن فقط)
+// 1) دخول الأدمن
 app.post('/api/admin/login', authBruteForceLimiter, async (req, res) => {
     try {
         const password = req.body && req.body.password;
@@ -715,7 +864,7 @@ app.post('/api/admin/login', authBruteForceLimiter, async (req, res) => {
     }
 });
 
-// 2) دخول الطبيب (بكود الطبيب فقط — لا يقبل كود الأدمن ولا الاستقبال)
+// 2) دخول الطبيب
 app.post('/api/auth/doctor-login', authBruteForceLimiter, async (req, res) => {
     try {
         const slug = cleanSlug(req.body && req.body.clinic_slug);
@@ -730,7 +879,7 @@ app.post('/api/auth/doctor-login', authBruteForceLimiter, async (req, res) => {
         }
         const row = cRes.rows[0];
         if (!row.password) {
-            return res.status(400).json({ error: 'لم يتم تعيين كلمة مرور لهذا الطبيب بعد.' });
+            return res.status(400).json({ error: 'لم يتم تفعيل كلمة مرور لهذا الطبيب بعد. أرسل طلب تفعيل للأدمن.' });
         }
 
         const check = verifyPassword(password, row.password);
@@ -749,7 +898,7 @@ app.post('/api/auth/doctor-login', authBruteForceLimiter, async (req, res) => {
     }
 });
 
-// 3) دخول مكتب الاستقبال (بكود الاستقبال فقط — لا يقبل كود الأدمن ولا الطبيب)
+// 3) دخول مكتب الاستقبال
 app.post('/api/auth/reception-login', authBruteForceLimiter, async (req, res) => {
     try {
         const slug = cleanSlug(req.body && req.body.clinic_slug);
@@ -765,7 +914,7 @@ app.post('/api/auth/reception-login', authBruteForceLimiter, async (req, res) =>
 
         const mainRow = await resolveMainClinicRow(cRes.rows[0]);
         if (!mainRow || !mainRow.reception_password) {
-            return res.status(400).json({ error: 'لم يتم تعيين كلمة مرور لمكتب الاستقبال بعد.' });
+            return res.status(400).json({ error: 'لم يتم تفعيل كلمة مرور مكتب الاستقبال بعد. أرسل طلب تفعيل للأدمن.' });
         }
 
         const check = verifyPassword(password, mainRow.reception_password);
@@ -785,51 +934,66 @@ app.post('/api/auth/reception-login', authBruteForceLimiter, async (req, res) =>
     }
 });
 
-// 4) تعيين كلمة مرور لأول مرة لطبيب أو استقبال جديد (تعمل فقط إذا لم توجد كلمة مرور مسبقة)
-app.post('/api/auth/setup-password', authBruteForceLimiter, async (req, res) => {
+// 4) إرسال طلب "نسيت كلمة المرور" أو "تفعيل لأول مرة" من الطبيب أو الاستقبال إلى الأدمن
+app.post('/api/auth/request-reset', resetRequestLimiter, async (req, res) => {
     try {
-        const page = String((req.body && req.body.page) || '').trim().toLowerCase();
+        const accountType = String((req.body && req.body.page) || '').trim().toLowerCase();
         const slug = cleanSlug(req.body && req.body.clinic_slug);
-        const newPassword = req.body && req.body.new_password;
+        const note = cleanText(req.body && req.body.note, 180);
+        const kindRaw = String((req.body && req.body.request_kind) || 'forgot').trim().toLowerCase();
+        const requestKind = kindRaw === 'initial_setup' ? 'initial_setup' : 'forgot';
 
-        if (page !== 'doctor' && page !== 'reception') {
-            return res.status(400).json({ error: 'نوع الصفحة غير صالح.' });
+        if (!['doctor', 'reception'].includes(accountType)) {
+            return res.status(400).json({ error: 'نوع الحساب غير صالح.' });
         }
-        if (!slug) return res.status(400).json({ error: 'معرف العيادة غير صالح.' });
-        if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
-            return res.status(400).json({ error: 'يجب أن تكون كلمة المرور بين 6 و 128 حرفاً.' });
-        }
-
-        const cRes = await db.query('SELECT id, slug, is_main, parent_id, password, reception_password FROM clinics WHERE slug = $1', [slug]);
-        if (cRes.rows.length === 0) return res.status(404).json({ error: 'العيادة أو الطبيب غير موجود.' });
-
-        if (page === 'doctor') {
-            const docRow = cRes.rows[0];
-            if (docRow.password && docRow.password.length > 0) {
-                return res.status(403).json({ error: 'تم تعيين كلمة مرور الطبيب مسبقاً، يرجى تسجيل الدخول.' });
-            }
-            await db.query('UPDATE clinics SET password = $1 WHERE id = $2', [hashPassword(newPassword), docRow.id]);
-            setRoleCookie(req, res, 'doctor', { slugs: [docRow.slug] });
-            return res.json({ success: true, message: 'تم حفظ كلمة مرور الطبيب بنجاح.' });
+        if (!slug) {
+            return res.status(400).json({ error: 'معرف العيادة أو الطبيب مطلوب.' });
         }
 
-        if (page === 'reception') {
+        const cRes = await db.query('SELECT id, name, slug, is_main, parent_id FROM clinics WHERE slug = $1', [slug]);
+        if (cRes.rows.length === 0) {
+            return res.status(404).json({ error: 'لم يتم العثور على العيادة أو الطبيب.' });
+        }
+
+        let targetSlug = cRes.rows[0].slug;
+        let targetName = cRes.rows[0].name;
+        if (accountType === 'reception') {
             const mainRow = await resolveMainClinicRow(cRes.rows[0]);
-            if (mainRow.reception_password && mainRow.reception_password.length > 0) {
-                return res.status(403).json({ error: 'تم تعيين كلمة مرور الاستقبال مسبقاً، يرجى تسجيل الدخول.' });
+            if (mainRow) {
+                targetSlug = mainRow.slug;
+                targetName = mainRow.name || targetName;
             }
-            await db.query('UPDATE clinics SET reception_password = $1 WHERE id = $2', [hashPassword(newPassword), mainRow.id]);
-            const allowedSlugs = await getReceptionAllowedSlugs(mainRow);
-            setRoleCookie(req, res, 'reception', { slugs: allowedSlugs, main_id: mainRow.id });
-            return res.json({ success: true, message: 'تم حفظ كلمة مرور الاستقبال بنجاح.' });
         }
+
+        // تحديث الطلب المعلق إن وجد مسبقاً لنفس الحساب لتجنب تكرار الإزعاج
+        const existing = await db.query(
+            `SELECT id FROM password_reset_requests WHERE clinic_slug = $1 AND account_type = $2 AND status = 'pending' LIMIT 1`,
+            [targetSlug, accountType]
+        );
+        if (existing.rows.length > 0) {
+            await db.query(
+                `UPDATE password_reset_requests SET requester_note = $1, request_kind = $2, created_at = CURRENT_TIMESTAMP WHERE id = $3`,
+                [note, requestKind, existing.rows[0].id]
+            );
+        } else {
+            await db.query(
+                `INSERT INTO password_reset_requests (clinic_slug, clinic_name, account_type, requester_note, request_kind, status)
+                 VALUES ($1, $2, $3, $4, $5, 'pending')`,
+                [targetSlug, targetName, accountType, note, requestKind]
+            );
+        }
+
+        res.json({
+            success: true,
+            message: 'تم إرسال طلبك إلى لوحة الأدمن بنجاح. تواصل مع الإدارة لاستلام كلمة المرور الجديدة.'
+        });
     } catch (err) {
-        console.error('setup-password error:', err.message);
-        res.status(500).json({ error: 'تعذر تعيين كلمة المرور.' });
+        console.error('request-reset error:', err.message);
+        res.status(500).json({ error: 'تعذر إرسال الطلب حالياً.' });
     }
 });
 
-// 5) تغيير كلمة المرور مباشرة من داخل كل صفحة (أدمن / طبيب / استقبال)
+// 5) تغيير كلمة المرور من داخل كل صفحة
 app.post('/api/auth/change-password', authBruteForceLimiter, async (req, res) => {
     try {
         const page = String((req.body && req.body.page) || '').trim().toLowerCase();
@@ -896,7 +1060,101 @@ app.post('/api/auth/change-password', authBruteForceLimiter, async (req, res) =>
     }
 });
 
-// 6) مساعدة للأدمن لإعادة تعيين كلمة مرور طبيب أو استقبال في حال نسيانها
+// 6) مسارات الأدمن لإدارة طلبات الاستعادة وتعيين كلمات مرور الأطباء والاستقبال
+app.get('/api/admin/reset-requests', requireAdmin, async (req, res) => {
+    try {
+        const pendingRes = await db.query(
+            `SELECT id, clinic_slug, clinic_name, account_type, requester_note, request_kind, status, created_at
+             FROM password_reset_requests
+             WHERE status = 'pending'
+             ORDER BY created_at DESC`
+        );
+        const recentRes = await db.query(
+            `SELECT id, clinic_slug, clinic_name, account_type, requester_note, request_kind, status, created_at, resolved_at
+             FROM password_reset_requests
+             WHERE status = 'resolved'
+             ORDER BY resolved_at DESC
+             LIMIT 10`
+        );
+        res.json({
+            pending_count: pendingRes.rows.length,
+            pending: pendingRes.rows,
+            recent_resolved: recentRes.rows
+        });
+    } catch (err) {
+        console.error('admin/reset-requests error:', err.message);
+        res.status(500).json({ error: 'تعذر تحميل طلبات الاستعادة.' });
+    }
+});
+
+app.post('/api/admin/resolve-reset-request', requireAdmin, async (req, res) => {
+    try {
+        const requestId = parseInt(req.body && req.body.request_id, 10);
+        const newPassword = req.body && req.body.new_password;
+
+        if (isNaN(requestId) || requestId <= 0) {
+            return res.status(400).json({ error: 'معرف الطلب غير صالح.' });
+        }
+        if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
+            return res.status(400).json({ error: 'يجب أن تكون كلمة المرور الجديدة 6 أحرف على الأقل.' });
+        }
+
+        const reqRowRes = await db.query(
+            'SELECT id, clinic_slug, clinic_name, account_type FROM password_reset_requests WHERE id = $1',
+            [requestId]
+        );
+        if (reqRowRes.rows.length === 0) {
+            return res.status(404).json({ error: 'الطلب غير موجود.' });
+        }
+        const r = reqRowRes.rows[0];
+
+        const cRes = await db.query('SELECT id, name, slug, is_main, parent_id FROM clinics WHERE slug = $1', [r.clinic_slug]);
+        if (cRes.rows.length === 0) {
+            await db.query(`UPDATE password_reset_requests SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP WHERE id = $1`, [requestId]);
+            return res.status(404).json({ error: 'العيادة أو الطبيب لم يعد موجوداً.' });
+        }
+
+        if (r.account_type === 'doctor') {
+            await db.query('UPDATE clinics SET password = $1 WHERE id = $2', [hashPassword(newPassword), cRes.rows[0].id]);
+            authBruteForceLimiter.clearBySuffix(`::doctor::${cRes.rows[0].slug}`);
+        } else {
+            const mainRow = await resolveMainClinicRow(cRes.rows[0]);
+            await db.query('UPDATE clinics SET reception_password = $1 WHERE id = $2', [hashPassword(newPassword), mainRow.id]);
+            authBruteForceLimiter.clearBySuffix(`::reception::${mainRow.slug}`);
+            const subDocs = await db.query('SELECT slug FROM clinics WHERE parent_id::text = $1::text', [mainRow.id]);
+            for (const d of subDocs.rows) {
+                authBruteForceLimiter.clearBySuffix(`::reception::${d.slug}`);
+            }
+        }
+
+        await db.query(
+            `UPDATE password_reset_requests SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP
+             WHERE clinic_slug = $1 AND account_type = $2 AND status = 'pending'`,
+            [r.clinic_slug, r.account_type]
+        );
+
+        res.json({
+            success: true,
+            message: `تم تعيين كلمة المرور الجديدة بنجاح لحساب (${r.clinic_name || r.clinic_slug}).`
+        });
+    } catch (err) {
+        console.error('resolve-reset-request error:', err.message);
+        res.status(500).json({ error: 'تعذر تنفيذ الطلب.' });
+    }
+});
+
+app.delete('/api/admin/reset-requests/:id', requireAdmin, async (req, res) => {
+    try {
+        const requestId = parseInt(req.params.id, 10);
+        if (isNaN(requestId)) return res.status(400).json({ error: 'معرف غير صالح.' });
+        await db.query('DELETE FROM password_reset_requests WHERE id = $1', [requestId]);
+        res.json({ success: true });
+    } catch (err) {
+        console.error('delete reset-request error:', err.message);
+        res.status(500).json({ error: 'تعذر حذف الطلب.' });
+    }
+});
+
 app.post('/api/admin/reset-staff-password', requireAdmin, async (req, res) => {
     try {
         const targetType = String((req.body && req.body.target_type) || '').trim().toLowerCase();
@@ -916,11 +1174,27 @@ app.post('/api/admin/reset-staff-password', requireAdmin, async (req, res) => {
 
         if (targetType === 'doctor') {
             await db.query('UPDATE clinics SET password = $1 WHERE id = $2', [hashPassword(newPassword), cRes.rows[0].id]);
+            authBruteForceLimiter.clearBySuffix(`::doctor::${cRes.rows[0].slug}`);
+            await db.query(
+                `UPDATE password_reset_requests SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP
+                 WHERE clinic_slug = $1 AND account_type = 'doctor' AND status = 'pending'`,
+                [cRes.rows[0].slug]
+            );
             return res.json({ success: true, message: `تم تحديث كلمة مرور الطبيب (${cRes.rows[0].name}) بنجاح.` });
         }
 
         const mainRow = await resolveMainClinicRow(cRes.rows[0]);
         await db.query('UPDATE clinics SET reception_password = $1 WHERE id = $2', [hashPassword(newPassword), mainRow.id]);
+        authBruteForceLimiter.clearBySuffix(`::reception::${mainRow.slug}`);
+        const subDocs = await db.query('SELECT slug FROM clinics WHERE parent_id::text = $1::text', [mainRow.id]);
+        for (const d of subDocs.rows) {
+            authBruteForceLimiter.clearBySuffix(`::reception::${d.slug}`);
+        }
+        await db.query(
+            `UPDATE password_reset_requests SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP
+             WHERE clinic_slug = $1 AND account_type = 'reception' AND status = 'pending'`,
+            [mainRow.slug]
+        );
         return res.json({ success: true, message: `تم تحديث كلمة مرور مكتب الاستقبال للعيادة (${mainRow.slug}) بنجاح.` });
     } catch (err) {
         console.error('reset-staff-password error:', err.message);
@@ -1046,7 +1320,7 @@ app.post(
                 [openTime, closeTime, String(mainId)]
             );
 
-            io.emit('clinic_hours_changed', { clinic_slug: slug, open_time: openTime, close_time: closeTime });
+            await emitToClinicFamily(mainId, 'clinic_hours_changed', { clinic_slug: slug, open_time: openTime, close_time: closeTime });
             res.json({
                 message: `تم حفظ أوقات عمل العيادة (${openTime} - ${closeTime}) بنجاح`,
                 open_time: openTime,
@@ -1070,21 +1344,22 @@ app.post(
             const clinicId = clinic.rows[0].id;
             const docName = clinic.rows[0].name;
 
-            const queue = await db.query('SELECT id, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [clinicId]);
-            let newPresence = true;
+            await db.query(
+                `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number, doctor_present)
+                 VALUES ($1, ${DZ_TODAY}, 'active', 0, 0, false)
+                 ON CONFLICT (clinic_id, queue_date) DO NOTHING`,
+                [clinicId]
+            );
 
-            if (queue.rows.length === 0) {
-                await db.query(
-                    `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number, doctor_present) VALUES ($1, CURRENT_DATE, 'active', 0, 0, true)`,
-                    [clinicId]
-                );
-                newPresence = true;
-            } else {
-                newPresence = !Boolean(queue.rows[0].doctor_present);
-                await db.query('UPDATE queues SET doctor_present = $1 WHERE id = $2', [newPresence, queue.rows[0].id]);
-            }
+            const toggled = await db.query(
+                `UPDATE queues SET doctor_present = NOT COALESCE(doctor_present, false)
+                 WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}
+                 RETURNING doctor_present`,
+                [clinicId]
+            );
+            const newPresence = Boolean(toggled.rows[0] && toggled.rows[0].doctor_present);
 
-            io.emit('doctor_presence_changed', { clinic_slug: slug, doctor_present: newPresence });
+            await emitToClinic(slug, 'doctor_presence_changed', { clinic_slug: slug, doctor_present: newPresence });
             res.json({
                 doctor_present: newPresence,
                 message: newPresence
@@ -1113,25 +1388,25 @@ app.post(
 
             if (apply_to_all_week) {
                 await db.query('UPDATE clinics SET max_daily_tickets = $1 WHERE id = $2', [parsedLimit, clinicId]);
-                await db.query('UPDATE queues SET max_tickets = $1 WHERE clinic_id = $2 AND queue_date >= CURRENT_DATE', [parsedLimit > 0 ? parsedLimit : null, clinicId]);
+                await db.query(
+                    `UPDATE queues SET max_tickets = $1 WHERE clinic_id = $2 AND queue_date >= ${DZ_TODAY}`,
+                    [parsedLimit > 0 ? parsedLimit : null, clinicId]
+                );
             } else {
                 const dateRes = booking_date
                     ? await db.query('SELECT ($1::date)::text as d', [booking_date])
-                    : await db.query('SELECT CURRENT_DATE::text as d');
+                    : await db.query(`SELECT (${DZ_TODAY})::text as d`);
                 const targetDate = dateRes.rows[0].d;
 
-                const q = await db.query('SELECT id FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinicId, targetDate]);
-                if (q.rows.length === 0) {
-                    await db.query(
-                        `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number, max_tickets) VALUES ($1, $2::date, 'active', 0, 0, $3)`,
-                        [clinicId, targetDate, parsedLimit]
-                    );
-                } else {
-                    await db.query('UPDATE queues SET max_tickets = $1 WHERE id = $2', [parsedLimit, q.rows[0].id]);
-                }
+                await db.query(
+                    `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number, max_tickets)
+                     VALUES ($1, $2::date, 'active', 0, 0, $3)
+                     ON CONFLICT (clinic_id, queue_date) DO UPDATE SET max_tickets = EXCLUDED.max_tickets`,
+                    [clinicId, targetDate, parsedLimit]
+                );
             }
 
-            io.emit('queue_status_changed', { clinic_slug: slug, max_tickets: parsedLimit });
+            await emitToClinic(slug, 'queue_status_changed', { clinic_slug: slug, max_tickets: parsedLimit });
             res.json({
                 message: apply_to_all_week
                     ? (parsedLimit > 0 ? `تم تحديد العدد الأقصى بـ ${parsedLimit} تذكرة يومياً طوال الأسبوع` : 'تم فتح العدد الأقصى للتذاكر (غير محدود) طوال الأسبوع')
@@ -1162,18 +1437,15 @@ app.get('/api/directory/doctors', async (req, res) => {
                    q.max_tickets as queue_max_tickets
             FROM clinics c
             INNER JOIN clinics p ON c.parent_id::text = p.id::text
-            LEFT JOIN queues q ON q.clinic_id = c.id AND q.queue_date = CURRENT_DATE
+            LEFT JOIN queues q ON q.clinic_id = c.id AND q.queue_date = ${DZ_TODAY}
             WHERE c.is_main = false AND c.parent_id IS NOT NULL
             ORDER BY c.created_at DESC
         `);
 
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-
         const directoryList = [];
         for (const row of clinicsRes.rows) {
             const effectiveSub = row.parent_sub || row.subscription_end;
-            if (effectiveSub && new Date(effectiveSub) < today) continue;
+            if (isSubscriptionExpired(effectiveSub)) continue;
 
             const effectiveMax = (row.queue_max_tickets !== null && row.queue_max_tickets !== undefined)
                 ? parseInt(row.queue_max_tickets, 10)
@@ -1225,15 +1497,15 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
         const openTime = cRow.open_time || cRow.parent_open_time || '08:00';
         const closeTime = cRow.close_time || cRow.parent_close_time || '16:00';
 
-        const todayPresenceRes = await db.query('SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [cRow.id]);
+        const todayPresenceRes = await db.query(`SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [cRow.id]);
         const doctorPresentToday = todayPresenceRes.rows.length > 0 ? Boolean(todayPresenceRes.rows[0].doctor_present) : false;
 
         const targetDateRes = date
-            ? await db.query(`SELECT ($1::date) as d, EXTRACT(DOW FROM $1::date) as dow, CURRENT_DATE as today, (CURRENT_DATE + INTERVAL '7 days')::date as max_d`, [date])
-            : await db.query(`SELECT CURRENT_DATE as d, EXTRACT(DOW FROM CURRENT_DATE) as dow, CURRENT_DATE as today, (CURRENT_DATE + INTERVAL '7 days')::date as max_d`);
+            ? await db.query(`SELECT ($1::date) as d, EXTRACT(DOW FROM $1::date) as dow, ($1::date >= ${DZ_TODAY} AND $1::date <= (${DZ_TODAY} + 7)) as is_valid`, [date])
+            : await db.query(`SELECT ${DZ_TODAY} as d, EXTRACT(DOW FROM ${DZ_TODAY}) as dow, true as is_valid`);
 
-        const { d, dow, today, max_d } = targetDateRes.rows[0];
-        if (new Date(d) < new Date(today) || new Date(d) > new Date(max_d)) {
+        const { d, dow, is_valid } = targetDateRes.rows[0];
+        if (!is_valid) {
             return res.status(400).json({ error: 'يمكن الحجز فقط خلال أسبوع كامل (7 أيام كحد أقصى)' });
         }
 
@@ -1310,7 +1582,7 @@ app.get('/api/tickets/check/:clinic_slug', async (req, res) => {
 
         const targetDateRes = date
             ? await db.query('SELECT ($1::date)::text as d', [date])
-            : await db.query('SELECT CURRENT_DATE::text as d');
+            : await db.query(`SELECT (${DZ_TODAY})::text as d`);
         const targetDate = targetDateRes.rows[0].d;
 
         const q = await db.query('SELECT id, current_number FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinic.rows[0].id, targetDate]);
@@ -1351,12 +1623,12 @@ app.get(
             const openTime = row.open_time || row.parent_open_time || '08:00';
             const closeTime = row.close_time || row.parent_close_time || '16:00';
 
-            const todayPresenceRes = await db.query('SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [row.id]);
+            const todayPresenceRes = await db.query(`SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [row.id]);
             const doctorPresentToday = todayPresenceRes.rows.length > 0 ? Boolean(todayPresenceRes.rows[0].doctor_present) : false;
 
             const targetDateRes = date
                 ? await db.query('SELECT ($1::date)::text as d', [date])
-                : await db.query('SELECT CURRENT_DATE::text as d');
+                : await db.query(`SELECT (${DZ_TODAY})::text as d`);
             const targetDate = targetDateRes.rows[0].d;
 
             const q = await db.query('SELECT id, current_number, last_issued_number, status, max_tickets FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [row.id, targetDate]);
@@ -1432,19 +1704,25 @@ app.post(
 
             const dateRes = booking_date
                 ? await db.query('SELECT ($1::date)::text as d', [booking_date])
-                : await db.query('SELECT CURRENT_DATE::text as d');
+                : await db.query(`SELECT (${DZ_TODAY})::text as d`);
             const targetDate = dateRes.rows[0].d;
 
-            let queue = await db.query('SELECT * FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinicId, targetDate]);
-            if (queue.rows.length === 0) {
-                queue = await db.query(`INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number) VALUES ($1, $2::date, 'paused', 0, 0) RETURNING *`, [clinicId, targetDate]);
-                io.emit('queue_status_changed', { clinic_slug: slug, status: 'paused', booking_date: targetDate });
-                return res.json({ status: 'paused' });
-            }
+            await db.query(
+                `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number)
+                 VALUES ($1, $2::date, 'active', 0, 0)
+                 ON CONFLICT (clinic_id, queue_date) DO NOTHING`,
+                [clinicId, targetDate]
+            );
 
-            const newStatus = queue.rows[0].status === 'paused' ? 'active' : 'paused';
-            await db.query('UPDATE queues SET status = $1 WHERE id = $2', [newStatus, queue.rows[0].id]);
-            io.emit('queue_status_changed', { clinic_slug: slug, status: newStatus, booking_date: targetDate });
+            const toggled = await db.query(
+                `UPDATE queues
+                 SET status = CASE WHEN status = 'paused' THEN 'active' ELSE 'paused' END
+                 WHERE clinic_id = $1 AND queue_date = $2::date
+                 RETURNING status`,
+                [clinicId, targetDate]
+            );
+            const newStatus = toggled.rows[0].status;
+            await emitToClinic(slug, 'queue_status_changed', { clinic_slug: slug, status: newStatus, booking_date: targetDate });
             res.json({ status: newStatus });
         } catch (err) {
             console.error('toggle-status error:', err.message);
@@ -1467,15 +1745,19 @@ app.post('/api/clinics', requireAdmin, async (req, res) => {
         const closeTime = cleanTime(req.body.close_time, '16:00');
 
         const result = await db.query(
-            `INSERT INTO clinics (name, slug, is_main, subscription_end, phone, email, address, specialty, open_time, close_time) VALUES ($1, $2, true, CURRENT_DATE + INTERVAL '1 month', $3, $4, $5, $6, $7, $8) RETURNING id, name, slug, subscription_end, phone, email, address, specialty, open_time, close_time`,
+            `INSERT INTO clinics (name, slug, is_main, subscription_end, phone, email, address, specialty, open_time, close_time)
+             VALUES ($1, $2, true, (${DZ_TODAY} + INTERVAL '1 month')::date, $3, $4, $5, $6, $7, $8)
+             RETURNING id, name, slug, subscription_end, phone, email, address, specialty, open_time, close_time`,
             [name, slug, phone, email, address, specialty, openTime, closeTime]
         );
+        parentSlugCache.clear();
         res.status(201).json({ message: 'تم', clinic: result.rows[0] });
     } catch (err) {
         res.status(400).json({ error: 'الرابط مستخدم مسبقاً أو البيانات غير صالحة.' });
     }
 });
 
+// إصدار التذاكر بعملية ذرية تمنع تكرار الأرقام نهائياً
 app.post('/api/tickets', publicBookingLimiter, async (req, res) => {
     try {
         const slug = cleanSlug(req.body && req.body.clinic_slug);
@@ -1483,7 +1765,10 @@ app.post('/api/tickets', publicBookingLimiter, async (req, res) => {
         const bookingDate = req.body && req.body.booking_date;
         if (!slug) return res.status(400).json({ error: 'الرابط غير صالح.' });
 
-        const clinic = await db.query(`SELECT id, name, is_main, subscription_end as doc_sub, parent_id, max_daily_tickets FROM clinics WHERE slug = $1`, [slug]);
+        const clinic = await db.query(
+            `SELECT id, name, is_main, subscription_end as doc_sub, parent_id, max_daily_tickets FROM clinics WHERE slug = $1`,
+            [slug]
+        );
         if (clinic.rows.length === 0) return res.status(404).json({ error: 'الرابط غير صحيح أو تم حذف الطبيب' });
 
         const cRow = clinic.rows[0];
@@ -1492,17 +1777,18 @@ app.post('/api/tickets', publicBookingLimiter, async (req, res) => {
             const parentRes = await db.query(`SELECT subscription_end FROM clinics WHERE id::text = $1::text`, [cRow.parent_id]);
             if (parentRes.rows.length > 0) subEnd = parentRes.rows[0].subscription_end;
         }
-        if (subEnd && new Date(subEnd) < new Date(new Date().setHours(0, 0, 0, 0))) {
+        if (isSubscriptionExpired(subEnd)) {
             return res.status(403).json({ error: 'اشتراك العيادة منتهي.' });
         }
 
-        let targetDateQuery = await db.query(`SELECT CURRENT_DATE::text as target_date, EXTRACT(DOW FROM CURRENT_DATE) as dow`);
+        let targetDateQuery = await db.query(`SELECT (${DZ_TODAY})::text as target_date, EXTRACT(DOW FROM ${DZ_TODAY}) as dow`);
         if (bookingDate) {
-            const checkDate = await db.query(`
-                SELECT ($1::date >= CURRENT_DATE AND $1::date <= (CURRENT_DATE + INTERVAL '7 days')::date) as is_valid,
-                       ($1::date)::text as target_date,
-                       EXTRACT(DOW FROM $1::date) as dow
-            `, [bookingDate]);
+            const checkDate = await db.query(
+                `SELECT ($1::date >= ${DZ_TODAY} AND $1::date <= (${DZ_TODAY} + 7)) as is_valid,
+                        ($1::date)::text as target_date,
+                        EXTRACT(DOW FROM $1::date) as dow`,
+                [bookingDate]
+            );
             if (!checkDate.rows[0].is_valid) {
                 return res.status(400).json({ error: 'يمكن التسجيل والحجز في حدود أسبوع كامل (7 أيام) كحد أقصى.' });
             }
@@ -1516,33 +1802,51 @@ app.post('/api/tickets', publicBookingLimiter, async (req, res) => {
         }
 
         const clinicId = cRow.id;
-        let queue = await db.query('SELECT * FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinicId, targetDate]);
-        if (queue.rows.length === 0) {
-            queue = await db.query(`INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number) VALUES ($1, $2::date, 'active', 0, 0) RETURNING *`, [clinicId, targetDate]);
-        }
+        const defaultMax = parseInt(cRow.max_daily_tickets || 0, 10);
 
-        const qRow = queue.rows[0];
-        if (qRow.status === 'paused') return res.status(400).json({ error: 'استقبال التذاكر متوقف مؤقتاً لهذا اليوم.' });
+        // 1. ضمان وجود صف الطابور دون تضارب
+        await db.query(
+            `INSERT INTO queues (clinic_id, queue_date, status, current_number, last_issued_number)
+             VALUES ($1, $2::date, 'active', 0, 0)
+             ON CONFLICT (clinic_id, queue_date) DO NOTHING`,
+            [clinicId, targetDate]
+        );
 
-        const effectiveMax = (qRow.max_tickets !== null && qRow.max_tickets !== undefined)
-            ? parseInt(qRow.max_tickets, 10)
-            : parseInt(cRow.max_daily_tickets || 0, 10);
+        // 2. زيادة العداد ذرياً بقفل صف PostgreSQL لمنع تكرار نفس الرقم
+        const atomicUpdate = await db.query(
+            `UPDATE queues q
+             SET last_issued_number = q.last_issued_number + 1
+             WHERE q.clinic_id = $1
+               AND q.queue_date = $2::date
+               AND q.status != 'paused'
+               AND (
+                 COALESCE(q.max_tickets, $3, 0) <= 0
+                 OR (SELECT COUNT(*) FROM tickets t WHERE t.queue_id = q.id AND t.status != 'cancelled') < COALESCE(q.max_tickets, $3, 0)
+               )
+             RETURNING q.id, q.last_issued_number`,
+            [clinicId, targetDate, defaultMax]
+        );
 
-        if (effectiveMax > 0) {
-            const activeCountRes = await db.query(`SELECT COUNT(*) FROM tickets WHERE queue_id = $1 AND status != 'cancelled'`, [qRow.id]);
-            const activeCount = parseInt(activeCountRes.rows[0].count || 0, 10);
-            if (activeCount >= effectiveMax) {
-                return res.status(400).json({ error: `نعتذر، اكتمل العدد الأقصى للتذاكر المسموح به لهذا اليوم (${effectiveMax} تذكرة).` });
+        if (atomicUpdate.rows.length === 0) {
+            const stateRes = await db.query('SELECT status, max_tickets FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinicId, targetDate]);
+            const st = stateRes.rows[0];
+            if (st && st.status === 'paused') {
+                return res.status(400).json({ error: 'استقبال التذاكر متوقف مؤقتاً لهذا اليوم.' });
             }
+            const effectiveMax = st && st.max_tickets !== null && st.max_tickets !== undefined
+                ? parseInt(st.max_tickets, 10)
+                : defaultMax;
+            return res.status(400).json({ error: `نعتذر، اكتمل العدد الأقصى للتذاكر المسموح به لهذا اليوم (${effectiveMax} تذكرة).` });
         }
 
-        const newNumber = qRow.last_issued_number + 1;
-        await db.query('UPDATE queues SET last_issued_number = $1 WHERE id = $2', [newNumber, qRow.id]);
-        await db.query('INSERT INTO tickets (queue_id, patient_name, ticket_number) VALUES ($1, $2, $3)', [qRow.id, patientName, newNumber]);
+        const queueId = atomicUpdate.rows[0].id;
+        const newNumber = atomicUpdate.rows[0].last_issued_number;
+
+        await db.query('INSERT INTO tickets (queue_id, patient_name, ticket_number) VALUES ($1, $2, $3)', [queueId, patientName, newNumber]);
 
         const cancelToken = makeCancelToken(slug, targetDate, newNumber);
 
-        io.emit('new_ticket', { clinic_slug: slug, ticket_number: newNumber, booking_date: targetDate });
+        await emitToClinic(slug, 'new_ticket', { clinic_slug: slug, ticket_number: newNumber, booking_date: targetDate });
         res.status(201).json({
             message: `رقمك هو: ${newNumber}`,
             ticket_number: newNumber,
@@ -1572,7 +1876,7 @@ app.post('/api/tickets/cancel', async (req, res) => {
 
         const dateRes = bookingDate
             ? await db.query('SELECT ($1::date)::text as d', [bookingDate])
-            : await db.query('SELECT CURRENT_DATE::text as d');
+            : await db.query(`SELECT (${DZ_TODAY})::text as d`);
         const targetDate = dateRes.rows[0].d;
 
         const isStaff = hasDoctorOrReceptionAccess(req, slug);
@@ -1586,8 +1890,8 @@ app.post('/api/tickets/cancel', async (req, res) => {
         const queue = await db.query('SELECT id FROM queues WHERE clinic_id = $1 AND queue_date = $2::date', [clinic.rows[0].id, targetDate]);
         if (queue.rows.length > 0) {
             await db.query('UPDATE tickets SET status = $1 WHERE queue_id = $2 AND ticket_number = $3', ['cancelled', queue.rows[0].id, ticketNumber]);
-            io.emit('new_ticket', { clinic_slug: slug });
-            io.emit('ticket_cancelled', { clinic_slug: slug, ticket_number: ticketNumber });
+            await emitToClinic(slug, 'new_ticket', { clinic_slug: slug });
+            await emitToClinic(slug, 'ticket_cancelled', { clinic_slug: slug, ticket_number: ticketNumber });
         }
         res.json({ message: 'تم الإلغاء' });
     } catch (err) {
@@ -1596,6 +1900,7 @@ app.post('/api/tickets/cancel', async (req, res) => {
     }
 });
 
+// النداء الذري للمريض التالي
 app.post(
     '/api/call-next',
     requireDoctorForSlug((req) => cleanSlug(req.body && req.body.clinic_slug)),
@@ -1605,23 +1910,35 @@ app.post(
             const clinic = await db.query('SELECT id, name FROM clinics WHERE slug = $1', [slug]);
             if (clinic.rows.length === 0) return res.status(404).json({ error: 'العيادة غير موجودة.' });
 
-            const queue = await db.query('SELECT id, current_number, last_issued_number, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [clinic.rows[0].id]);
-            if (queue.rows.length === 0 || queue.rows[0].current_number >= queue.rows[0].last_issued_number) {
+            const beforeRes = await db.query(
+                `SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`,
+                [clinic.rows[0].id]
+            );
+            const wasPresent = beforeRes.rows.length > 0 && Boolean(beforeRes.rows[0].doctor_present);
+
+            const nextRes = await db.query(
+                `UPDATE queues
+                 SET current_number = current_number + 1, doctor_present = true
+                 WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY} AND current_number < last_issued_number
+                 RETURNING id, current_number`,
+                [clinic.rows[0].id]
+            );
+
+            if (nextRes.rows.length === 0) {
                 return res.status(400).json({ error: 'لا يوجد مرضى في الانتظار.' });
             }
 
-            const wasPresent = Boolean(queue.rows[0].doctor_present);
-            const newCurrent = queue.rows[0].current_number + 1;
-            await db.query('UPDATE queues SET current_number = $1, doctor_present = true WHERE id = $2', [newCurrent, queue.rows[0].id]);
+            const qId = nextRes.rows[0].id;
+            const newCurrent = nextRes.rows[0].current_number;
 
-            const ticket = await db.query('SELECT patient_name, status FROM tickets WHERE queue_id = $1 AND ticket_number = $2', [queue.rows[0].id, newCurrent]);
+            const ticket = await db.query('SELECT patient_name, status FROM tickets WHERE queue_id = $1 AND ticket_number = $2', [qId, newCurrent]);
             const patientName = ticket.rows.length > 0 ? ticket.rows[0].patient_name : `مريض رقم ${newCurrent}`;
             const ticketStatus = ticket.rows.length > 0 ? ticket.rows[0].status : 'waiting';
 
             if (!wasPresent) {
-                io.emit('doctor_presence_changed', { clinic_slug: slug, doctor_present: true });
+                await emitToClinic(slug, 'doctor_presence_changed', { clinic_slug: slug, doctor_present: true });
             }
-            io.emit('call_patient', { clinic_slug: slug, current_number: newCurrent, status: ticketStatus });
+            await emitToClinic(slug, 'call_patient', { clinic_slug: slug, current_number: newCurrent, status: ticketStatus });
             res.status(200).json({ message: `الرقم: ${newCurrent}`, patient_name: patientName, ticket_status: ticketStatus, doctor_name: clinic.rows[0].name });
         } catch (err) {
             console.error('call-next error:', err.message);
@@ -1745,7 +2062,10 @@ app.get('/api/queue-status/:clinic_slug', async (req, res) => {
         const closeTime = row.close_time || row.parent_close_time || '16:00';
         const defaultMax = parseInt(row.max_daily_tickets || 0, 10);
 
-        const queue = await db.query('SELECT id, current_number, last_issued_number, status, max_tickets, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [row.id]);
+        const queue = await db.query(
+            `SELECT id, current_number, last_issued_number, status, max_tickets, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`,
+            [row.id]
+        );
         if (queue.rows.length === 0) {
             return res.json({
                 current_number: 0,
@@ -1849,7 +2169,7 @@ app.get(
             if (clinic.rows.length === 0) return res.status(404).json({ error: 'deleted' });
             const cId = clinic.rows[0].id;
 
-            const q = await db.query('SELECT id, current_number, last_issued_number FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [cId]);
+            const q = await db.query(`SELECT id, current_number, last_issued_number FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [cId]);
             let today = 0, waiting = 0;
             if (q.rows.length > 0) {
                 const totalRes = await db.query(`SELECT COUNT(*) FROM tickets WHERE queue_id = $1 AND status != 'cancelled'`, [q.rows[0].id]);
@@ -1858,9 +2178,9 @@ app.get(
                 waiting = parseInt(waitRes.rows[0].count || 0, 10);
             }
 
-            const weeklyRes = await db.query(`SELECT COUNT(*) FROM tickets t JOIN queues q ON t.queue_id = q.id WHERE q.clinic_id = $1 AND q.queue_date >= CURRENT_DATE - INTERVAL '7 days' AND t.status != 'cancelled'`, [cId]);
+            const weeklyRes = await db.query(`SELECT COUNT(*) FROM tickets t JOIN queues q ON t.queue_id = q.id WHERE q.clinic_id = $1 AND q.queue_date >= (${DZ_TODAY} - 7) AND t.status != 'cancelled'`, [cId]);
             const weekly = parseInt(weeklyRes.rows[0].count || 0, 10);
-            const monthlyRes = await db.query(`SELECT COUNT(*) FROM tickets t JOIN queues q ON t.queue_id = q.id WHERE q.clinic_id = $1 AND q.queue_date >= CURRENT_DATE - INTERVAL '30 days' AND t.status != 'cancelled'`, [cId]);
+            const monthlyRes = await db.query(`SELECT COUNT(*) FROM tickets t JOIN queues q ON t.queue_id = q.id WHERE q.clinic_id = $1 AND q.queue_date >= (${DZ_TODAY} - 30) AND t.status != 'cancelled'`, [cId]);
             const monthly = parseInt(monthlyRes.rows[0].count || 0, 10);
 
             const busyRes = await db.query(`
@@ -1921,7 +2241,7 @@ app.get('/api/clinic-doctors/:main_slug', async (req, res) => {
             const defaultMax = parseInt(doc.max_daily_tickets || 0, 10);
             const openTime = doc.open_time || clinicOpenTime;
             const closeTime = doc.close_time || clinicCloseTime;
-            const q = await db.query('SELECT id, current_number, last_issued_number, status, max_tickets, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [doc.id]);
+            const q = await db.query(`SELECT id, current_number, last_issued_number, status, max_tickets, doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [doc.id]);
             if (q.rows.length > 0) {
                 const qRow = q.rows[0];
                 const effectiveMax = (qRow.max_tickets !== null && qRow.max_tickets !== undefined)
@@ -1973,7 +2293,7 @@ app.get('/api/clinic-doctors/:main_slug', async (req, res) => {
     }
 });
 
-// ======================== مسارات الأدمن (محمية بكود الأدمن فقط) ========================
+// ======================== مسارات الأدمن ========================
 
 app.get('/api/admin/clinics', requireAdmin, async (req, res) => {
     try {
@@ -2025,6 +2345,7 @@ app.post('/api/admin/add-doctor', requireAdmin, async (req, res) => {
             'INSERT INTO clinics (name, slug, is_main, parent_id, phone, email, address, specialty, open_time, close_time) VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8, $9)',
             [name, slug, parent_id, finalPhone, finalEmail, finalAddress, specialty, finalOpen, finalClose]
         );
+        parentSlugCache.clear();
         res.json({ message: 'تم' });
     } catch (err) {
         console.error('add-doctor error:', err.message);
@@ -2040,7 +2361,7 @@ app.post('/api/admin/renew', requireAdmin, async (req, res) => {
             return res.status(400).json({ error: 'عدد الأشهر أو معرف العيادة غير صالح.' });
         }
         await db.query(
-            `UPDATE clinics SET subscription_end = GREATEST(COALESCE(subscription_end, CURRENT_DATE), CURRENT_DATE) + ($2 * INTERVAL '1 month') WHERE id::text = $1::text`,
+            `UPDATE clinics SET subscription_end = (GREATEST(COALESCE(subscription_end, ${DZ_TODAY}), ${DZ_TODAY}) + ($2 * INTERVAL '1 month'))::date WHERE id::text = $1::text`,
             [clinicId, months]
         );
         res.json({ message: 'تم التجديد بنجاح' });
@@ -2058,8 +2379,10 @@ async function deepDeleteClinicById(clinicId) {
     await db.query('DELETE FROM tickets WHERE queue_id IN (SELECT id FROM queues WHERE clinic_id = $1)', [id]);
     await db.query('DELETE FROM queues WHERE clinic_id = $1', [id]);
     try { await db.query('DELETE FROM patient_records WHERE clinic_slug = $1', [slug]); } catch (e) {}
+    try { await db.query('DELETE FROM password_reset_requests WHERE clinic_slug = $1', [slug]); } catch (e) {}
     await db.query('DELETE FROM clinics WHERE id = $1', [id]);
-    io.emit('doctor_deleted', { clinic_slug: slug });
+    await emitToClinic(slug, 'doctor_deleted', { clinic_slug: slug });
+    parentSlugCache.clear();
     return slug;
 }
 
@@ -2112,10 +2435,10 @@ app.post(
 
             const clinic = await db.query('SELECT id FROM clinics WHERE slug = $1', [slug]);
             if (clinic.rows.length > 0) {
-                const queue = await db.query('SELECT id FROM queues WHERE clinic_id = $1 AND queue_date = CURRENT_DATE', [clinic.rows[0].id]);
+                const queue = await db.query(`SELECT id FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [clinic.rows[0].id]);
                 if (queue.rows.length > 0) {
                     await db.query('UPDATE tickets SET status = $1 WHERE queue_id = $2 AND ticket_number = $3', [status, queue.rows[0].id, ticketNumber]);
-                    io.emit('ticket_status_updated', { clinic_slug: slug, ticket_number: ticketNumber, status });
+                    await emitToClinic(slug, 'ticket_status_updated', { clinic_slug: slug, ticket_number: ticketNumber, status });
                 }
             }
             res.json({ message: 'تم' });
