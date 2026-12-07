@@ -327,6 +327,15 @@ function cleanTime(val, fallback) {
     return /^([01]\d|2[0-3]):[0-5]\d$/.test(str) ? str : fallback;
 }
 
+function cleanMapsUrl(val) {
+    const str = String(val || '').trim().slice(0, 500);
+    if (!str) return '';
+    if (/^https?:\/\/(www\.)?(google\.[a-z.]+\/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl\/maps)/i.test(str)) {
+        return str;
+    }
+    return '';
+}
+
 function createRateLimiter({ windowMs, max, message, skip, keyGenerator, onlyCountFailures }) {
     const hits = new Map();
     setInterval(() => {
@@ -659,6 +668,7 @@ const initDB = async (retries = 3) => {
                 phone VARCHAR(50) DEFAULT '',
                 email VARCHAR(255) DEFAULT '',
                 address VARCHAR(255) DEFAULT '',
+                maps_url TEXT DEFAULT '',
                 password VARCHAR(255) DEFAULT NULL,
                 reception_password VARCHAR(255) DEFAULT NULL,
                 specialty VARCHAR(255) DEFAULT 'طب عام',
@@ -705,6 +715,7 @@ const initDB = async (retries = 3) => {
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS phone VARCHAR(50) DEFAULT '';`,
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS email VARCHAR(255) DEFAULT '';`,
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS address VARCHAR(255) DEFAULT '';`,
+            `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS maps_url TEXT DEFAULT '';`,
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS password VARCHAR(255) DEFAULT NULL;`,
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS reception_password VARCHAR(255) DEFAULT NULL;`,
             `ALTER TABLE clinics ADD COLUMN IF NOT EXISTS specialty VARCHAR(255) DEFAULT 'طب عام';`,
@@ -1425,10 +1436,10 @@ app.post(
 app.get('/api/directory/doctors', async (req, res) => {
     try {
         const clinicsRes = await db.query(`
-            SELECT c.id, c.name, c.slug, c.specialty, c.phone, c.email, c.address, c.is_main, c.parent_id, c.subscription_end, c.max_daily_tickets,
+            SELECT c.id, c.name, c.slug, c.specialty, c.phone, c.email, c.address, c.maps_url, c.is_main, c.parent_id, c.subscription_end, c.max_daily_tickets,
                    c.open_time, c.close_time,
                    p.name as parent_clinic_name, p.subscription_end as parent_sub,
-                   p.phone as parent_phone, p.email as parent_email, p.address as parent_address,
+                   p.phone as parent_phone, p.email as parent_email, p.address as parent_address, p.maps_url as parent_maps_url,
                    p.open_time as parent_open_time, p.close_time as parent_close_time,
                    COALESCE(q.current_number, 0) as current_number,
                    COALESCE(q.last_issued_number, 0) as last_issued_number,
@@ -1460,6 +1471,7 @@ app.get('/api/directory/doctors', async (req, res) => {
                 phone: row.phone || row.parent_phone || '',
                 email: row.email || row.parent_email || '',
                 address: row.address || row.parent_address || '',
+                maps_url: row.maps_url || row.parent_maps_url || '',
                 clinic_name: row.parent_clinic_name || row.name,
                 open_time: row.open_time || row.parent_open_time || '08:00',
                 close_time: row.close_time || row.parent_close_time || '16:00',
@@ -1484,8 +1496,8 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
         const slug = cleanSlug(req.params.clinic_slug);
         const { date } = req.query;
         const clinic = await db.query(`
-            SELECT c.id, c.name, c.specialty, c.max_daily_tickets, c.open_time, c.close_time,
-                   p.open_time as parent_open_time, p.close_time as parent_close_time
+            SELECT c.id, c.name, c.specialty, c.address, c.maps_url, c.max_daily_tickets, c.open_time, c.close_time,
+                   p.address as parent_address, p.maps_url as parent_maps_url, p.open_time as parent_open_time, p.close_time as parent_close_time
             FROM clinics c
             LEFT JOIN clinics p ON c.parent_id::text = p.id::text
             WHERE c.slug = $1
@@ -1496,6 +1508,8 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
         const defaultMax = parseInt(cRow.max_daily_tickets || 0, 10);
         const openTime = cRow.open_time || cRow.parent_open_time || '08:00';
         const closeTime = cRow.close_time || cRow.parent_close_time || '16:00';
+        const clinicAddress = cRow.address || cRow.parent_address || '';
+        const clinicMapsUrl = cRow.maps_url || cRow.parent_maps_url || '';
 
         const todayPresenceRes = await db.query(`SELECT doctor_present FROM queues WHERE clinic_id = $1 AND queue_date = ${DZ_TODAY}`, [cRow.id]);
         const doctorPresentToday = todayPresenceRes.rows.length > 0 ? Boolean(todayPresenceRes.rows[0].doctor_present) : false;
@@ -1516,6 +1530,8 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
                 status: 'friday_off',
                 doctor_name: cRow.name,
                 specialty: cRow.specialty || 'طب عام',
+                address: clinicAddress,
+                maps_url: clinicMapsUrl,
                 open_time: openTime,
                 close_time: closeTime,
                 doctor_present: doctorPresentToday,
@@ -1532,6 +1548,8 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
                 status: 'active',
                 doctor_name: cRow.name,
                 specialty: cRow.specialty || 'طب عام',
+                address: clinicAddress,
+                maps_url: clinicMapsUrl,
                 open_time: openTime,
                 close_time: closeTime,
                 doctor_present: doctorPresentToday,
@@ -1555,6 +1573,8 @@ app.get('/api/directory/preview/:clinic_slug', async (req, res) => {
             status: qRow.status,
             doctor_name: cRow.name,
             specialty: cRow.specialty || 'طب عام',
+            address: clinicAddress,
+            maps_url: clinicMapsUrl,
             open_time: openTime,
             close_time: closeTime,
             doctor_present: doctorPresentToday,
@@ -1740,15 +1760,16 @@ app.post('/api/clinics', requireAdmin, async (req, res) => {
         const phone = cleanText(req.body.phone, 40);
         const email = cleanText(req.body.email, 120);
         const address = cleanText(req.body.address, 200);
+        const mapsUrl = cleanMapsUrl(req.body.maps_url);
         const specialty = cleanText(req.body.specialty, 100) || 'عيادة طبية';
         const openTime = cleanTime(req.body.open_time, '08:00');
         const closeTime = cleanTime(req.body.close_time, '16:00');
 
         const result = await db.query(
-            `INSERT INTO clinics (name, slug, is_main, subscription_end, phone, email, address, specialty, open_time, close_time)
-             VALUES ($1, $2, true, (${DZ_TODAY} + INTERVAL '1 month')::date, $3, $4, $5, $6, $7, $8)
-             RETURNING id, name, slug, subscription_end, phone, email, address, specialty, open_time, close_time`,
-            [name, slug, phone, email, address, specialty, openTime, closeTime]
+            `INSERT INTO clinics (name, slug, is_main, subscription_end, phone, email, address, maps_url, specialty, open_time, close_time)
+             VALUES ($1, $2, true, (${DZ_TODAY} + INTERVAL '1 month')::date, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id, name, slug, subscription_end, phone, email, address, maps_url, specialty, open_time, close_time`,
+            [name, slug, phone, email, address, mapsUrl, specialty, openTime, closeTime]
         );
         parentSlugCache.clear();
         res.status(201).json({ message: 'تم', clinic: result.rows[0] });
@@ -2297,7 +2318,7 @@ app.get('/api/clinic-doctors/:main_slug', async (req, res) => {
 
 app.get('/api/admin/clinics', requireAdmin, async (req, res) => {
     try {
-        const allRes = await db.query(`SELECT id, name, slug, subscription_end, phone, email, address, specialty, is_main, parent_id, max_daily_tickets, open_time, close_time, created_at FROM clinics ORDER BY created_at DESC`);
+        const allRes = await db.query(`SELECT id, name, slug, subscription_end, phone, email, address, maps_url, specialty, is_main, parent_id, max_daily_tickets, open_time, close_time, created_at FROM clinics ORDER BY created_at DESC`);
         const mainClinics = allRes.rows.filter(r => r.is_main === true || !r.parent_id);
         const subDocs = allRes.rows.filter(r => !r.is_main && r.parent_id);
 
@@ -2326,30 +2347,54 @@ app.post('/api/admin/add-doctor', requireAdmin, async (req, res) => {
         let finalAddress = cleanText(req.body.address, 200);
         let finalPhone = cleanText(req.body.phone, 40);
         let finalEmail = cleanText(req.body.email, 120);
+        let finalMapsUrl = cleanMapsUrl(req.body.maps_url);
         const specialty = cleanText(req.body.specialty, 100) || 'طب عام';
         let finalOpen = '08:00';
         let finalClose = '16:00';
 
         if (parent_id) {
-            const parentRes = await db.query('SELECT phone, email, address, open_time, close_time FROM clinics WHERE id::text = $1::text', [parent_id]);
+            const parentRes = await db.query(
+                'SELECT phone, email, address, maps_url, open_time, close_time FROM clinics WHERE id::text = $1::text',
+                [parent_id]
+            );
             if (parentRes.rows.length > 0) {
                 if (!finalAddress) finalAddress = parentRes.rows[0].address || '';
                 if (!finalPhone) finalPhone = parentRes.rows[0].phone || '';
                 if (!finalEmail) finalEmail = parentRes.rows[0].email || '';
+                if (!finalMapsUrl) finalMapsUrl = parentRes.rows[0].maps_url || '';
                 if (parentRes.rows[0].open_time) finalOpen = parentRes.rows[0].open_time;
                 if (parentRes.rows[0].close_time) finalClose = parentRes.rows[0].close_time;
             }
         }
 
         await db.query(
-            'INSERT INTO clinics (name, slug, is_main, parent_id, phone, email, address, specialty, open_time, close_time) VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8, $9)',
-            [name, slug, parent_id, finalPhone, finalEmail, finalAddress, specialty, finalOpen, finalClose]
+            'INSERT INTO clinics (name, slug, is_main, parent_id, phone, email, address, maps_url, specialty, open_time, close_time) VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8, $9, $10)',
+            [name, slug, parent_id, finalPhone, finalEmail, finalAddress, finalMapsUrl, specialty, finalOpen, finalClose]
         );
         parentSlugCache.clear();
         res.json({ message: 'تم' });
     } catch (err) {
         console.error('add-doctor error:', err.message);
         res.status(400).json({ error: 'تعذر إضافة الطبيب (قد يكون الرابط مستخدماً مسبقاً).' });
+    }
+});
+
+app.post('/api/admin/update-maps', requireAdmin, async (req, res) => {
+    try {
+        const clinicId = String((req.body && req.body.clinic_id) || '').trim();
+        const mapsUrl = cleanMapsUrl(req.body && req.body.maps_url);
+        if (!clinicId) return res.status(400).json({ error: 'معرف العيادة مطلوب.' });
+        if (req.body.maps_url && !mapsUrl) {
+            return res.status(400).json({ error: 'يرجى إدخال رابط Google Maps صحيح يبدأ بـ https://' });
+        }
+        await db.query(
+            'UPDATE clinics SET maps_url = $1 WHERE id::text = $2::text OR parent_id::text = $2::text',
+            [mapsUrl, clinicId]
+        );
+        res.json({ message: 'تم تحديث رابط الموقع على الخريطة بنجاح' });
+    } catch (err) {
+        console.error('update-maps error:', err.message);
+        res.status(500).json({ error: 'تعذر تحديث رابط الخريطة.' });
     }
 });
 

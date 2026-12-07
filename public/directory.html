@@ -124,6 +124,11 @@
             <p style="margin: 0 0 10px; color: var(--text); font-size: 0.9rem; font-weight: 800;" id="modalDocHours">🕒 08:00 - 16:00</p>
             <div class="presence-pill pres-no" id="modalDocPresence">🟠 الطبيب لم يحضر بعد إلى العيادة</div>
 
+            <a id="docMapsLink" href="#" target="_blank" rel="noopener noreferrer"
+               style="display:none; width:100%; box-sizing:border-box; text-align:center; padding:12px; margin:10px 0; border-radius:12px; background:#2563eb; color:#fff; text-decoration:none; font-weight:800; font-size:0.98rem;">
+               📍 عرض موقع العيادة على Google Maps
+            </a>
+
             <div class="qr-frame">
                 <img id="modalDocQr" src="" alt="Doctor QR">
             </div>
@@ -193,6 +198,19 @@
         let selectedDateStr = '';
         let selectedDateIndex = new Date().getDay() === 5 ? 1 : 0;
         let currentLang = localStorage.getItem('dir_lang') || 'ar';
+
+        function getGoogleMapsLink(doc) {
+            const directUrl = String((doc && doc.maps_url) || '').trim();
+            if (/^https?:\/\/(www\.)?(google\.[a-z.]+\/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl\/maps)/i.test(directUrl)) {
+                return directUrl;
+            }
+            const rawAddr = String((doc && doc.address) || '').trim();
+            if (/^https?:\/\/(www\.)?(google\.[a-z.]+\/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl\/maps)/i.test(rawAddr)) {
+                return rawAddr;
+            }
+            const query = rawAddr || `${doc.clinic_name || ''} ${doc.name || ''}`.trim();
+            return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+        }
 
         function getFormattedDateOffset(daysOffset) {
             const d = new Date();
@@ -343,6 +361,18 @@
                 : `🏥 ${activeDoctor.clinic_name}`;
 
             updateModalMeta(activeDoctor.open_time, activeDoctor.close_time, Boolean(activeDoctor.doctor_present));
+
+            const mapsEl = document.getElementById('docMapsLink');
+            if (mapsEl) {
+                const hasLocation = Boolean(
+                    (activeDoctor.maps_url && activeDoctor.maps_url.trim()) ||
+                    (activeDoctor.address && activeDoctor.address.trim()) ||
+                    activeDoctor.clinic_name ||
+                    activeDoctor.name
+                );
+                mapsEl.href = getGoogleMapsLink(activeDoctor);
+                mapsEl.style.display = hasLocation ? 'block' : 'none';
+            }
 
             const docDirectUrl = `${window.location.origin}/patient.html?clinic=${encodeURIComponent(activeDoctor.slug)}`;
             document.getElementById('modalDocQr').src = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(docDirectUrl)}`;

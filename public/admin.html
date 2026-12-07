@@ -570,6 +570,10 @@
                             <input type="text" id="cAddress" placeholder="مثال: أدرار - وسط المدينة مقابل البريد المركزي">
                         </div>
                         <div class="input-group">
+                            <label>🗺️ رابط موقع العيادة في Google Maps (اختياري):</label>
+                            <input type="url" id="clinicMapsUrl" placeholder="رابط موقع العيادة في Google Maps (اختياري) https://maps.app.goo.gl/...">
+                        </div>
+                        <div class="input-group">
                             <label data-i18n="lblPhone">رقم هاتف العيادة / واتساب:</label>
                             <input type="text" id="cPhone" placeholder="مثال: 213661000000">
                         </div>
@@ -663,6 +667,10 @@
                 <div class="input-group">
                     <label>عنوان العيادة / مكتب الطبيب (يظهر في الوصفة الطبية):</label>
                     <input type="text" id="docAddress" placeholder="يُملأ تلقائياً بعنوان العيادة أو عدّله هنا...">
+                </div>
+                <div class="input-group">
+                    <label>🗺️ رابط Google Maps خاص بالطبيب (اختياري):</label>
+                    <input type="url" id="docMapsUrl" placeholder="رابط Google Maps خاص بالطبيب (يُترك فارغاً لاستخدام موقع العيادة)">
                 </div>
             </div>
             <div style="display: flex; gap: 10px;">
@@ -964,6 +972,7 @@
                                     <div style="font-size:0.82rem; color:var(--muted); margin-top:6px; line-height:1.6;">
                                         🔗 Slug العيادة: <strong>${c.slug}</strong>
                                         ${c.address ? `<br>📍 العنوان: <strong>${c.address}</strong>` : ''}
+                                        ${c.maps_url ? `<br>🗺️ <a href="${c.maps_url}" target="_blank" style="color:var(--accent); font-weight:bold;">فتح موقع العيادة في Google Maps</a>` : ''}
                                         ${c.phone ? `<br>📞 ${c.phone}` : ''}
                                         ${c.email ? `<br>✉️ ${c.email}` : ''}
                                     </div>
@@ -1017,6 +1026,7 @@
                                 <button class="btn btn-sm" style="flex:1;" onclick="renewClinic('${c.id}', 3)">+ 3 أشهر</button>
                                 <button class="btn btn-sm" style="flex:1;" onclick="renewClinic('${c.id}', 6)">+ 6 أشهر</button>
                                 <button class="btn btn-sm" style="flex:1;" onclick="renewClinic('${c.id}', 12)">+ سنة</button>
+                                <button class="btn btn-sm btn-blue" style="flex:1;" onclick="updateClinicMaps('${c.id}', '${(c.maps_url || '').replace(/'/g, '')}')">📍 الموقع</button>
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
                                 <button class="btn btn-sm btn-purple" style="flex:1;" onclick="copyAllClinicLinks('${c.id}')">📋 نسخ جميع روابط العيادة وأطبائها</button>
@@ -1045,7 +1055,8 @@
             const subDocs = subDoctorsMap[c.id] || [];
 
             let msg = `مرحباً بكم في نظام ClinicFlow 🏥 (${c.name})\n` +
-                      (c.address ? `📍 العنوان: ${c.address}\n\n` : `\n`) +
+                      (c.address ? `📍 العنوان: ${c.address}\n` : '') +
+                      (c.maps_url ? `🗺️ الموقع على الخريطة: ${c.maps_url}\n\n` : `\n`) +
                       `📺 رابط شاشة التلفاز + QR:\n${API_BASE}/tv.html?clinic=${c.slug}\n\n` +
                       `🖥️ رابط مكتب الاستقبال:\n${API_BASE}/reception.html?clinic=${c.slug}\n\n` +
                       `📱 رابط بوابة العيادة للمرضى:\n${API_BASE}/patient.html?clinic=${c.slug}\n`;
@@ -1117,11 +1128,11 @@
 
         function exportCSVReport() {
             if (!allClinicsData.length) return showToast('⚠️ لا توجد بيانات لتصديرها');
-            let csv = '\uFEFFاسم العيادة,الرابط المختصر,العنوان,رقم الهاتف,البريد الإلكتروني,تاريخ انتهاء الاشتراك,عدد الأطباء المضافين\n';
+            let csv = '\uFEFFاسم العيادة,الرابط المختصر,العنوان,رابط Google Maps,رقم الهاتف,البريد الإلكتروني,تاريخ انتهاء الاشتراك,عدد الأطباء المضافين\n';
             allClinicsData.forEach(c => {
                 const subDate = c.subscription_end ? new Date(c.subscription_end).toLocaleDateString('ar-DZ') : '';
                 const subCount = (subDoctorsMap[c.id] || []).length;
-                csv += `"${c.name}","${c.slug}","${c.address || ''}","${c.phone || ''}","${c.email || ''}","${subDate}","${subCount}"\n`;
+                csv += `"${c.name}","${c.slug}","${c.address || ''}","${c.maps_url || ''}","${c.phone || ''}","${c.email || ''}","${subDate}","${subCount}"\n`;
             });
             const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
             const a = document.createElement('a');
@@ -1137,6 +1148,7 @@
             const name = document.getElementById('cName').value.trim();
             const slug = document.getElementById('cSlug').value.trim();
             const address = document.getElementById('cAddress').value.trim();
+            const maps_url = (document.getElementById('clinicMapsUrl')?.value || '').trim();
             const phone = document.getElementById('cPhone').value.trim();
             const email = document.getElementById('cEmail').value.trim();
 
@@ -1146,11 +1158,13 @@
                 const res = await fetch(`${API_BASE}/api/clinics`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, slug, address, specialty: 'عيادة طبية', phone, email })
+                    body: JSON.stringify({ name, slug, address, maps_url, specialty: 'عيادة طبية', phone, email })
                 });
                 const data = await res.json();
                 if (res.ok) {
-                    ['cName', 'cSlug', 'cAddress', 'cPhone', 'cEmail'].forEach(id => document.getElementById(id).value = '');
+                    ['cName', 'cSlug', 'cAddress', 'clinicMapsUrl', 'cPhone', 'cEmail'].forEach(id => {
+                        if (document.getElementById(id)) document.getElementById(id).value = '';
+                    });
                     showToast('✔️ تم إنشاء العيادة وعنوانها بنجاح! يمكنك الآن إضافة الأطباء بداخلها.');
                     await loadClinics();
                     switchTab('clinics-list-tab', document.getElementById('navListBtn'));
@@ -1162,6 +1176,23 @@
                 }
             } catch (e) {
                 showToast('❌ خطأ في الاتصال بالخادم');
+            }
+        }
+
+        async function updateClinicMaps(clinicId, currentUrl) {
+            const url = prompt('الصق رابط Google Maps الخاص بالعيادة (اتركه فارغاً للحذف):', currentUrl || '');
+            if (url === null) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/admin/update-maps`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ clinic_id: clinicId, maps_url: url.trim() })
+                });
+                const data = await res.json();
+                showToast(res.ok ? '✔️ ' + (data.message || 'تم تحديث موقع العيادة بنجاح') : '❌ ' + (data.error || 'حدث خطأ'));
+                if (res.ok && typeof loadClinics === 'function') loadClinics();
+            } catch (e) {
+                showToast('❌ خطأ في الاتصال بالخادم أثناء تحديث الموقع');
             }
         }
 
@@ -1187,6 +1218,7 @@
             document.getElementById('docPhone').value = defaultPhone;
             document.getElementById('docEmail').value = defaultEmail;
             document.getElementById('docAddress').value = defaultAddress;
+            if (document.getElementById('docMapsUrl')) document.getElementById('docMapsUrl').value = '';
             document.getElementById('addDoctorModal').style.display = 'flex';
         }
 
@@ -1202,6 +1234,7 @@
             const phone = document.getElementById('docPhone').value.trim();
             const email = document.getElementById('docEmail').value.trim();
             const address = document.getElementById('docAddress').value.trim();
+            const maps_url = (document.getElementById('docMapsUrl')?.value || '').trim();
 
             if (!name || !slug) return showToast('⚠️ يرجى كتابة اسم الطبيب والرابط المختصر');
 
@@ -1209,7 +1242,7 @@
                 const res = await fetch(`${API_BASE}/api/admin/add-doctor`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ parent_id, name, slug, specialty, phone, email, address })
+                    body: JSON.stringify({ parent_id, name, slug, specialty, phone, email, address, maps_url })
                 });
                 if (res.ok) {
                     closeAddDoctorModal();
@@ -1249,7 +1282,7 @@
                     showToast('❌ تعذر حذف العيادة');
                 }
             } catch (e) {
-                showToast('❌ خطأ اتصال أثناء حذف العيادة');
+                showToast('❌ خطأ اتصال أثناء الحذف');
             }
         }
 
